@@ -102,15 +102,6 @@ interface PendingDeleteTarget {
   onDeleteWithFile: () => Promise<boolean>;
 }
 
-function panPlatformFromTask(t: PanTask): string {
-  if (t.sourceKind === 'bt_magnet') return 'BT 磁力';
-  if (t.sourceKind === 'bt_torrent') return 'BT 种子';
-  if (t.sourceKind === 'tg_channel') return 'Telegram 频道';
-  if (t.sourceKind === 'tg_group') return 'Telegram 群组';
-  if (t.sourceKind === 'direct' || t.provider === 'direct') return '直链';
-  return providerLabel(t.provider);
-}
-
 function readInitialSettings(): AppSettings {
   let theme: ThemeMode = 'system';
   let language: LanguageMode = 'zh';
@@ -599,6 +590,12 @@ export function App() {
   });
   const { enqueue: enqueueBatch, resolveVideo: resolveBatchVideo, patch: patchBatch } = batch;
 
+  const refreshOpenLibrary = useRef(() => {});
+  refreshOpenLibrary.current = () => {
+    if (tab === 'library') void loadLibrary();
+  };
+  const panCompletionNotices = useRef(new Set<string>());
+
   // Subscribe to Media & Pan sidecar events
   useEffect(() => {
     if (!isTauri()) return;
@@ -611,7 +608,16 @@ export function App() {
 
     listenMediaEvents(({ event, data }) => {
       const d = (data || {}) as Record<string, unknown>;
-      if (event === 'parseStatus') {
+      if (event === 'ready') {
+        setMediaTasks([]);
+        void mediaRpc<MediaTask[]>('taskList').then((tasks) => {
+          if (!disposed) setMediaTasks((prev) => [...(tasks || [])].reverse().reduce(mergeMediaTask, prev));
+        }).catch((error) => {
+          if (!disposed) notify('error', tr('读取媒体任务失败', 'Could not load media tasks'), errorMessage(error));
+        });
+        refreshRecentHistory();
+        refreshOpenLibrary.current();
+      } else if (event === 'parseStatus') {
         const url = String(d.url || '');
         const text = String(d.text || '');
         setPending((prev) => prev.map((p) => (p.url === url ? { ...p, status: text } : p)));
@@ -667,6 +673,10 @@ export function App() {
           void sendSystemNotification(isEnNow ? 'Sift · Download Complete' : 'Sift · 下载完成', task.title);
         }
         refreshRecentHistory();
+        refreshOpenLibrary.current();
+      } else if (event === 'historyChanged') {
+        refreshRecentHistory();
+        refreshOpenLibrary.current();
       } else if (event === 'sniffUpdate') {
         setSniffSession({
           sniffId: String(d.sniffId || ''),
@@ -721,35 +731,22 @@ export function App() {
       } else if (event === 'tasks') {
         const updated = (d.updated as PanTask[]) || [];
         const removed = new Set((d.removed as string[]) || []);
+        const notices = panCompletionNotices.current;
+        for (const id of removed) notices.delete(id);
+        for (const task of updated) {
+          if (task.status !== 'completed' || notices.has(task.id) || removed.has(task.id)) continue;
+          notices.add(task.id);
+          if (panTasksRef.current.some((old) => old.id === task.id && old.status === 'completed')) continue;
+          const en = settingsRef.current.language === 'en';
+          notify('success', en ? 'Download complete' : '下载完成', task.name);
+          if (settingsRef.current.notify_done) {
+            void sendSystemNotification(en ? 'Sift · Download Complete' : 'Sift · 下载完成', task.name);
+          }
+        }
         setPanTasks((prev) => {
-          const map = new Map(prev.map((t) => [t.id, t]));
-          removed.forEach((id) => map.delete(id));
-          updated.forEach((t) => {
-            const old = map.get(t.id);
-            map.set(t.id, old ? { ...old, ...t } : t);
-            if (t.status === 'completed' && old?.status !== 'completed') {
-              const isEnNow = settingsRef.current.language === 'en';
-              notify('success', isEnNow ? 'Download complete' : '下载完成', t.name);
-              if (settingsRef.current.notify_done) {
-                void sendSystemNotification(isEnNow ? 'Sift · Download Complete' : 'Sift · 下载完成', t.name);
-              }
-              const ctype = t.provider === 'torrent' ? 'torrent' : t.provider === 'telegram' ? 'telegram' : 'pan';
-              mediaRpc('recordPanHistory', {
-                vkey: `pan:${t.provider}:${t.id}`,
-                title: t.name,
-                platform: panPlatformFromTask(t),
-                filepath: t.filePath || t.saveDir || '',
-                packageDir: t.packageDir || '',
-                ownedFiles: t.ownedFiles || [],
-                size: t.size || 0,
-                kind: 'pan',
-                count: t.files || 1,
-                contentType: ctype,
-              })
-                .then(() => refreshRecentHistory())
-                .catch(() => {});
-            }
-          });
+          const map = new Map(prev.map((task) => [task.id, task]));
+          for (const task of updated) map.set(task.id, { ...map.get(task.id), ...task });
+          for (const id of removed) map.delete(id);
           return Array.from(map.values());
         });
       } else if (event === 'progress') {
@@ -1583,10 +1580,16 @@ export function App() {
                       await panRpc('retryFailed').catch(() => {});
                       await mediaRpc('taskRetryFailed').catch(() => {});
                     } else if (action === 'clearDone') {
-                      await panRpc('clearCompleted').catch(() => {});
-                      await mediaRpc('taskClearDone').catch(() => {});
-                      setMediaTasks((prev) => prev.filter((t) => !['done', 'exists', 'canceled'].includes(t.status)));
-                      notify('info', '已清理本次会话的已完成记录（本地文件已保留）');
+                      try {
+                        const candidates = new Set(mediaTasks.filter((t) => ['done', 'exists', 'canceled'].includes(t.status)).map((t) => t.id));
+                        await Promise.all([panRpc('clearCompleted'), mediaRpc('taskClearDone')]);
+                        const remaining = await mediaRpc<MediaTask[]>('taskList');
+                        const retained = new Set(remaining.map((task) => task.id));
+                        setMediaTasks((prev) => prev.filter((t) => retained.has(t.id) || !candidates.has(t.id)));
+                        notify('info', tr('已清理已完成的任务，本地文件已保留', 'Cleared completed tasks. Local files were kept.'));
+                      } catch (error) {
+                        notify('error', tr('清理已完成任务失败', 'Could not clear completed tasks'), errorMessage(error));
+                      }
                     }
                   }}
                   onOpenPath={handleOpenPath}

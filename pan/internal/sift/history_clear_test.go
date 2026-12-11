@@ -80,7 +80,7 @@ func TestHistoryUpgradesOwnedFilesColumn(t *testing.T) {
 	}
 	defer h.Close()
 	var version int
-	if err := h.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 9 {
+	if err := h.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != historySchema {
 		t.Fatalf("Schema %d: %v", version, err)
 	}
 	refs, err := h.DownloadReferences(0, "")

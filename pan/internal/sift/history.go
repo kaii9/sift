@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const historySchema = 9
+const historySchema = 10
 
 type HistoryRow struct {
 	ID          int64   `json:"id"`
@@ -96,7 +96,7 @@ var platformKeys = map[string]string{
 	"123云盘": "pan123", "Mega": "mega", "Telegram": "telegram", "BT 种子": "torrent",
 }
 
-// History manages SQLite history.db (Schema v9, WAL mode, 100% compatible with existing DBs).
+// History manages SQLite history.db (Schema v10, WAL mode, 100% compatible with existing DBs).
 type History struct {
 	mu     sync.Mutex
 	db     *sql.DB
@@ -140,6 +140,7 @@ func (h *History) init() error {
 			quality TEXT, filepath TEXT, size INTEGER, ts REAL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_vkey ON downloads(vkey)`,
+		`CREATE TABLE IF NOT EXISTS pan_history_commits (vkey TEXT PRIMARY KEY)`,
 		`CREATE TABLE IF NOT EXISTS sections (
 			id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, icon TEXT, platform TEXT,
 			builtin INTEGER DEFAULT 0, sort INTEGER DEFAULT 0, ts REAL, kind TEXT DEFAULT 'video', hidden INTEGER DEFAULT 0

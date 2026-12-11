@@ -68,6 +68,7 @@ type ListProgressSink interface {
 
 // Options 是创建 Core 的参数。
 type Options struct {
+	Archive      func(queue.TaskView) error
 	RemoveOutput func(queue.TaskView, []fsutil.DownloadReference) ([]string, error)
 	Interactive  bool // 桌面外壳可显示验证码；CLI 默认不等待人工输入。
 	DataDir      string
@@ -116,7 +117,7 @@ func New(opts Options) (*Core, error) {
 	if opts.Interactive {
 		handler = captchas.ask
 	}
-	q, err := queue.New(queue.Options{DataDir: opts.DataDir, Defaults: opts.Defaults, Events: opts.Events, CaptchaHandler: handler, RemoveOutput: opts.RemoveOutput})
+	q, err := queue.New(queue.Options{DataDir: opts.DataDir, Defaults: opts.Defaults, Events: opts.Events, CaptchaHandler: handler, RemoveOutput: opts.RemoveOutput, Archive: opts.Archive})
 	if err != nil {
 		return nil, err
 	}
