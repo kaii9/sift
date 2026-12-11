@@ -110,6 +110,7 @@ func (m *Manager) getClient() (*torrent.Client, error) {
 	}
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.DataDir = filepath.Join(m.dir, "data") // 只是兜底：每个任务都会给自己的存储位置
+	cfg.DefaultStorage = noopStorage{}         // 避免默认 mmap/BoltDB 在数据目录打开多余句柄
 	cfg.Seed = false                           // 下完不做种
 	cfg.ListenPort = 0                         // 随机端口：同一台电脑上开着别的 BT 软件也不冲突
 	cfg.Logger = alog.Default.FilterLevel(alog.Error)
@@ -454,19 +455,14 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return engine.Permanent(fmt.Errorf("无法创建下载目录：%w", err))
 	}
-	index := map[string]int{} // 种子里的文件路径 → 编号（FilePathMaker 只给文件信息，按路径找回编号）
-	for i, f := range info.UpvertedFiles() {
-		index[strings.Join(f.BestPath(), "/")] = i
+	st := newClassicFileStorage(baseDir, func(_ *metainfo.Info, fileIndex int, _ metainfo.FileInfo) string {
+		return rel(fileIndex)
+	}, true)
+	var closeStorageOnce sync.Once
+	closeStorage := func() {
+		closeStorageOnce.Do(func() { _ = st.Close() })
 	}
-	st := storage.NewFileOpts(storage.NewFileClientOpts{
-		ClientBaseDir:   baseDir,
-		TorrentDirMaker: func(base string, _ *metainfo.Info, _ metainfo.Hash) string { return base },
-		FilePathMaker: func(o storage.FilePathMakerOpts) string {
-			return rel(index[strings.Join(o.File.BestPath(), "/")])
-		},
-		Logger: quietLogger(),
-	})
-	defer st.Close()
+	defer closeStorage()
 
 	// 打开分享时取元数据加进去的同一个种子（或者上次没关干净的）：先去掉，换上这个任务的存储位置
 	if old, ok := cl.Torrent(ih); ok {
@@ -483,10 +479,14 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 	if err != nil {
 		return fmt.Errorf("添加种子失败：%w", err)
 	}
-	defer func() {
-		t.Drop()
-		waitClosed(t)
-	}()
+	var dropOnce sync.Once
+	dropTorrent := func() {
+		dropOnce.Do(func() {
+			t.Drop()
+			waitClosed(t)
+		})
+	}
+	defer dropTorrent()
 	if m.testAdded != nil {
 		m.testAdded(t)
 	}
@@ -546,9 +546,9 @@ func (m *Manager) fetch(ctx context.Context, mi *metainfo.MetaInfo, info *metain
 		}
 	}
 
-	// 下完：关掉种子（释放文件），删掉没勾选的文件被边界分块顺带写出来的部分
-	t.Drop()
-	waitClosed(t)
+	// 下完：关掉种子并释放存储（确保所有文件句柄已关闭），删掉没勾选的文件被边界分块顺带写出来的部分
+	dropTorrent()
+	closeStorage()
 	wanted := map[int]bool{}
 	for _, i := range sel {
 		wanted[i] = true

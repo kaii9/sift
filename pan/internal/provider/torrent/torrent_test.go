@@ -14,7 +14,6 @@ import (
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
-	"github.com/anacrolix/torrent/storage"
 	"golang.org/x/time/rate"
 
 	"pandl/internal/engine"
@@ -58,16 +57,25 @@ func seed(t *testing.T, parent, name string, files map[string][]byte, uploadBps 
 	if uploadBps > 0 {
 		cfg.UploadRateLimiter = rate.NewLimiter(rate.Limit(uploadBps), 64<<10)
 	}
-	cfg.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{ClientBaseDir: parent})
+	seederStorage := newClassicFileStorage(parent, nil, false)
+	cfg.DefaultStorage = seederStorage
 	cl, err := torrent.NewClient(cfg)
 	if err != nil {
+		_ = seederStorage.Close()
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { cl.Close() })
 	tt, err := cl.AddTorrent(mi)
 	if err != nil {
+		cl.Close()
+		_ = seederStorage.Close()
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		tt.Drop()
+		waitClosed(tt)
+		cl.Close()
+		_ = seederStorage.Close()
+	})
 	<-tt.GotInfo()
 	if err := tt.VerifyData(); err != nil {
 		t.Fatal(err)

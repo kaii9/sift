@@ -333,11 +333,15 @@ func buildToolEnv(ffDir, proxyURL string) []string {
 		if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
 			setOrReplace("HTTP_PROXY", p)
 			setOrReplace("HTTPS_PROXY", p)
-			setOrReplace("http_proxy", p)
-			setOrReplace("https_proxy", p)
+			if runtime.GOOS != "windows" {
+				setOrReplace("http_proxy", p)
+				setOrReplace("https_proxy", p)
+			}
 		} else if strings.HasPrefix(lower, "socks") {
 			setOrReplace("ALL_PROXY", p)
-			setOrReplace("all_proxy", p)
+			if runtime.GOOS != "windows" {
+				setOrReplace("all_proxy", p)
+			}
 		}
 	}
 	return env
