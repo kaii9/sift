@@ -1,0 +1,14 @@
+# Enforce consistent LF line endings across macOS & Windows (prevents gofmt CRLF failures on Windows)
+* text=auto eol=lf
+
+*.ps1 text eol=crlf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.dmg binary
+*.exe binary
+*.zip binary

@@ -36,7 +36,10 @@ jobs:
         run: go test -race -tags nowebtorrent,purego_utp ./...
       - name: 编译 sift-engine 静态二进制
         shell: bash
-        run: CGO_ENABLED=0 go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin/sift-engine ./cmd/sift-engine
+        run: |
+          OUT="bin/sift-engine"
+          [[ "${RUNNER_OS}" == "Windows" ]] && OUT="bin/sift-engine.exe"
+          CGO_ENABLED=0 go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o "${OUT}" ./cmd/sift-engine
 
   desktop:
     name: Tauri 2 + React/TS 桌面端（${{ matrix.os }}）

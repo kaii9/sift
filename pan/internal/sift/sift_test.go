@@ -243,16 +243,26 @@ func TestFindBinaryBundledAndFFprobeCoLocation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	hasPathPrefix := func(p, dir string) bool {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			p = resolved
+		}
+		if runtime.GOOS == "windows" {
+			return strings.HasPrefix(strings.ToLower(p), strings.ToLower(dir))
+		}
+		return strings.HasPrefix(p, dir)
+	}
+
 	ff, ffBundled := FindBinaryEx("ffmpeg")
-	if !ffBundled || !strings.HasPrefix(ff, tmp) {
+	if !ffBundled || !hasPathPrefix(ff, tmp) {
 		t.Fatalf("expected bundled ffmpeg in %s, got path=%q bundled=%v", tmp, ff, ffBundled)
 	}
 	fp, fpBundled := FindBinaryEx("ffprobe")
-	if !fpBundled || !strings.HasPrefix(fp, tmp) {
+	if !fpBundled || !hasPathPrefix(fp, tmp) {
 		t.Fatalf("expected bundled ffprobe co-located in ffmpeg/ under %s, got path=%q bundled=%v", tmp, fp, fpBundled)
 	}
 	rt := FindJSRuntime()
-	if !rt.Bundled || rt.Engine != "quickjs" || !strings.HasPrefix(rt.Path, tmp) {
+	if !rt.Bundled || rt.Engine != "quickjs" || !hasPathPrefix(rt.Path, tmp) {
 		t.Fatalf("expected bundled quickjs runtime under %s, got %+v", tmp, rt)
 	}
 }
@@ -270,7 +280,7 @@ func TestBuildToolEnvAndProxyNormalization(t *testing.T) {
 	foundHTTPS := false
 	foundCA := false
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "PATH=/opt/sift/ffmpeg") {
+		if len(kv) >= 5 && strings.EqualFold(kv[:5], "PATH=") && strings.HasPrefix(kv[5:], "/opt/sift/ffmpeg") {
 			foundPath = true
 		}
 		if kv == "HTTP_PROXY=http://127.0.0.1:7890" {
