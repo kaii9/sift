@@ -1,0 +1,304 @@
+package sift
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"os"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	reURL        = regexp.MustCompile(`https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+`)
+	reSchemeless = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9./_@-])((?:www\.)?(?:bilibili\.com|b23\.tv|youtube\.com|youtu\.be|v\.douyin\.com|douyin\.com|iesdouyin\.com|v\.kuaishou\.com|kuaishou\.com|xiaohongshu\.com|xhslink\.com|x\.com|twitter\.com|tiktok\.com|vm\.tiktok\.com|vt\.tiktok\.com|instagram\.com|weibo\.com|m\.weibo\.cn|reddit\.com|redd\.it|vimeo\.com|twitch\.tv|facebook\.com|fb\.watch|pan\.baidu\.com|yun\.baidu\.com|pan\.quark\.cn|123pan\.com|123pan\.cn|123684\.com|123865\.com|mega\.nz|t\.me|telegram\.me)/[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+)`)
+	rePan        = regexp.MustCompile(`(?i)^(?:https?://(?:(?:pan|yun)\.baidu\.com/(?:s/|share/|wap/)|pan\.quark\.cn/s/|(?:www\.)?(?:123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com|123592\.com)/s/|\d+\.share\.123pan\.cn/|mega\.(?:nz|co\.nz|io)/)|magnet:\?|https?://[^?#\s]+\.torrent(?:[?#]|$))`)
+	rePanText    = regexp.MustCompile(`(?i)(?:pan|yun)\.baidu\.com/|pan\.quark\.cn/s/|123pan\.c(?:om|n)|123684\.com|123865\.com|123912\.com|123592\.com|mega\.(?:nz|co\.nz|io)/|magnet:\?|\.torrent\b`)
+	reMagnet     = regexp.MustCompile(`(?i)magnet:\?[^\s"'<>，。；！？、（）【】《》「」]+`)
+	reTGURL      = regexp.MustCompile(`(?i)^https?://(?:t\.me|telegram\.me|telegram\.dog)/`)
+	reTGText     = regexp.MustCompile(`(?i)(?:^|[\s(（【「])(?:https?://)?(?:t\.me|telegram\.me|telegram\.dog)/[A-Za-z0-9_+/@-]+`)
+
+	reSocialHost = regexp.MustCompile(`(?i)(?:^|\.)(?:bilibili\.com|b23\.tv|youtube\.com|youtu\.be|douyin\.com|iesdouyin\.com|kuaishou\.com|kuaishouapp\.com|gifshow\.com|chenzhongtech\.com|xiaohongshu\.com|rednote\.com|xhslink\.com|x\.com|twitter\.com|tiktok\.com|tiktokv\.com|instagram\.com|weibo\.com|weibo\.cn|reddit\.com|redd\.it|vimeo\.com|twitch\.tv|facebook\.com|fb\.watch)$`)
+
+	directFileExts = map[string]bool{
+		".zip": true, ".tar": true, ".gz": true, ".tgz": true, ".xz": true, ".bz2": true, ".7z": true, ".rar": true, ".zst": true,
+		".dmg": true, ".pkg": true, ".exe": true, ".msi": true, ".iso": true, ".img": true, ".apk": true, ".ipa": true,
+		".deb": true, ".rpm": true, ".appimage": true, ".bin": true, ".whl": true, ".jar": true, ".war": true,
+		".pdf": true, ".epub": true, ".doc": true, ".docx": true, ".xls": true, ".xlsx": true, ".ppt": true, ".pptx": true,
+		".csv": true, ".sql": true, ".sqlite": true, ".db": true, ".psd": true, ".ai": true, ".sketch": true, ".fig": true,
+		".mp4": true, ".mkv": true, ".mov": true, ".avi": true, ".webm": true, ".flv": true, ".ts": true,
+		".mp3": true, ".flac": true, ".wav": true, ".m4a": true, ".aac": true, ".ogg": true, ".opus": true,
+		".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".gif": true, ".svg": true, ".heic": true, ".avif": true,
+		".ttf": true, ".otf": true, ".woff2": true,
+	}
+
+	reSecretParam = regexp.MustCompile(`(?i)(sign|signature|sig|token|access_token|refresh_token|auth_key|auth_token|pwd|passwd|password|csrf|sessdata|bili_jct|sessionid|bduss|api_hash|yt_api_key|client_secret)=([^&;\s'"<>#]+)`)
+	reHomeMac     = regexp.MustCompile(`/Users/[^/\s:*?"<>|]+`)
+)
+
+type DetectedLinks struct {
+	VideoURLs  []string `json:"videoUrls"`
+	DirectURLs []string `json:"directUrls"`
+	PanURLs    []string `json:"panUrls"`
+	TGURLs     []string `json:"tgUrls"`
+	Magnets    []string `json:"magnets"`
+	HasPan     bool     `json:"hasPan"`
+	HasTG      bool     `json:"hasTg"`
+	HasDirect  bool     `json:"hasDirect"`
+	TotalCount int      `json:"totalCount"`
+}
+
+// IsDirectFileURL identifies ordinary HTTP/HTTPS direct file download links (archives, installers,
+// documents, raw media files, GitHub release assets, etc.) while excluding video/social sites.
+func IsDirectFileURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if reSocialHost.MatchString(host) {
+		return false
+	}
+	lp := strings.ToLower(u.Path)
+	if strings.Contains(lp, "/releases/download/") {
+		return true
+	}
+	ext := strings.ToLower(path.Ext(lp))
+	if directFileExts[ext] {
+		return true
+	}
+	return false
+}
+
+// ProbeDirectHTTPFile sends a lightweight HEAD (with Range GET fallback) to detect whether
+// an arbitrary extensionless HTTP URL serves a downloadable direct file (non-HTML / attachment).
+func ProbeDirectHTTPFile(ctx context.Context, rawURL, proxy string) (ok bool, fileName string, size int64) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false, "", 0
+	}
+	if reSocialHost.MatchString(strings.ToLower(u.Hostname())) {
+		return false, "", 0
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	client := NewHTTPClient(proxy, 10*time.Second)
+
+	req, err := http.NewRequestWithContext(pctx, http.MethodHead, rawURL, nil)
+	if err != nil {
+		return false, "", 0
+	}
+	req.Header.Set("User-Agent", desktopUA)
+	resp, err := client.Do(req)
+	if err != nil || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusForbidden {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		req2, err2 := http.NewRequestWithContext(pctx, http.MethodGet, rawURL, nil)
+		if err2 != nil {
+			return false, "", 0
+		}
+		req2.Header.Set("User-Agent", desktopUA)
+		req2.Header.Set("Range", "bytes=0-0")
+		resp, err = client.Do(req2)
+		if err != nil {
+			return false, "", 0
+		}
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return false, "", 0
+	}
+
+	cd := resp.Header.Get("Content-Disposition")
+	ct := strings.ToLower(strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0]))
+	isAttach := strings.Contains(strings.ToLower(cd), "attachment")
+	if cd != "" {
+		if _, params, perr := mime.ParseMediaType(cd); perr == nil && params["filename"] != "" {
+			fileName = params["filename"]
+		}
+	}
+	if fileName == "" {
+		base := path.Base(resp.Request.URL.Path)
+		if base != "" && base != "/" && base != "." {
+			if un, uerr := url.PathUnescape(base); uerr == nil {
+				fileName = un
+			} else {
+				fileName = base
+			}
+		}
+	}
+	isBinaryCT := ct != "" &&
+		!strings.HasPrefix(ct, "text/html") &&
+		!strings.HasPrefix(ct, "application/xhtml") &&
+		!strings.HasPrefix(ct, "application/json") &&
+		!strings.HasPrefix(ct, "text/plain") &&
+		!strings.HasPrefix(ct, "application/xml") &&
+		!strings.HasPrefix(ct, "text/xml") &&
+		(strings.HasPrefix(ct, "application/") || strings.HasPrefix(ct, "video/") || strings.HasPrefix(ct, "audio/") || strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "font/"))
+
+	if !isAttach && !isBinaryCT {
+		return false, "", 0
+	}
+	size = resp.ContentLength
+	if size <= 1 {
+		if m := reRangeTotal.FindStringSubmatch(resp.Header.Get("Content-Range")); len(m) == 2 {
+			size, _ = strconv.ParseInt(m[1], 10, 64)
+		}
+	}
+	return true, fileName, size
+}
+
+func trimTrailingURLPunct(u string) string {
+	for len(u) > 0 {
+		runes := []rune(u)
+		last := runes[len(runes)-1]
+		if !strings.ContainsRune(".,;:!?'\"])}>，。；！？、（）【】《》「」『』“”‘’…", last) {
+			break
+		}
+		var open rune
+		switch last {
+		case ')':
+			open = '('
+		case ']':
+			open = '['
+		case '}':
+			open = '{'
+		}
+		if open != 0 && strings.Count(u, string(open)) >= strings.Count(u, string(last)) {
+			break
+		}
+		u = string(runes[:len(runes)-1])
+	}
+	return u
+}
+
+func ExtractURLs(text string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, 8)
+	add := func(raw string) {
+		u := trimTrailingURLPunct(strings.TrimSpace(raw))
+		if len(u) > 10 && !seen[u] {
+			seen[u] = true
+			out = append(out, u)
+		}
+	}
+	for _, u := range reURL.FindAllString(text, -1) {
+		add(u)
+	}
+	// Also pick up scheme-less well-known site URLs in pasted text / link lists
+	noSchemeText := reURL.ReplaceAllString(text, " ")
+	for _, m := range reSchemeless.FindAllStringSubmatch(noSchemeText, -1) {
+		if len(m) >= 2 {
+			add("https://" + m[1])
+		}
+	}
+	return out
+}
+
+func DetectLinks(text string) DetectedLinks {
+	rawMagnets := reMagnet.FindAllString(text, -1)
+	seenMag := map[string]bool{}
+	magnets := []string{}
+	for _, m := range rawMagnets {
+		m = strings.TrimRight(m, ".,;:!?)]}>")
+		if m != "" && !seenMag[m] {
+			seenMag[m] = true
+			magnets = append(magnets, m)
+		}
+	}
+	cleaned := reMagnet.ReplaceAllString(text, " ")
+	allURLs := ExtractURLs(cleaned)
+	videoURLs := []string{}
+	directURLs := []string{}
+	panURLs := []string{}
+	tgURLs := []string{}
+	for _, u := range allURLs {
+		switch {
+		case rePan.MatchString(u):
+			panURLs = append(panURLs, u)
+		case reTGURL.MatchString(u):
+			tgURLs = append(tgURLs, u)
+		case IsDirectFileURL(u):
+			directURLs = append(directURLs, u)
+		default:
+			videoURLs = append(videoURLs, u)
+		}
+	}
+	return DetectedLinks{
+		VideoURLs:  videoURLs,
+		DirectURLs: directURLs,
+		PanURLs:    panURLs,
+		TGURLs:     tgURLs,
+		Magnets:    magnets,
+		HasPan:     rePanText.MatchString(text) || len(panURLs) > 0 || len(magnets) > 0,
+		HasTG:      reTGText.MatchString(text) || len(tgURLs) > 0,
+		HasDirect:  len(directURLs) > 0,
+		TotalCount: len(videoURLs) + len(directURLs) + len(panURLs) + len(tgURLs) + len(magnets),
+	}
+}
+
+func Redact(text string) string {
+	if text == "" {
+		return text
+	}
+	if strings.Contains(text, "=") {
+		text = reSecretParam.ReplaceAllString(text, "$1=***")
+	}
+	if strings.Contains(text, "/Users/") {
+		text = reHomeMac.ReplaceAllString(text, "~")
+	}
+	return text
+}
+
+var (
+	extraCAOnce sync.Once
+	extraCAPool *x509.CertPool
+)
+
+func loadEnvCertPool() *x509.CertPool {
+	extraCAOnce.Do(func() {
+		caFile := firstNonEmpty(os.Getenv("SSL_CERT_FILE"), os.Getenv("REQUESTS_CA_BUNDLE"), os.Getenv("CURL_CA_BUNDLE"))
+		if caFile == "" {
+			return
+		}
+		pemBytes, err := os.ReadFile(caFile)
+		if err != nil || len(pemBytes) == 0 {
+			return
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if pool.AppendCertsFromPEM(pemBytes) {
+			extraCAPool = pool
+		}
+	})
+	return extraCAPool
+}
+
+// NewHTTPClient creates an HTTP client that honors explicit proxyStr, OS system proxy, and standard CA env vars.
+func NewHTTPClient(proxyStr string, timeout time.Duration) *http.Client {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if p := NormalizeGoProxyURL(firstNonEmpty(proxyStr, SystemProxy())); p != "" {
+		if u, err := url.Parse(p); err == nil {
+			tr.Proxy = http.ProxyURL(u)
+		}
+	}
+	if pool := loadEnvCertPool(); pool != nil {
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		}
+		tr.TLSClientConfig.RootCAs = pool
+	}
+	return &http.Client{Transport: tr, Timeout: timeout}
+}

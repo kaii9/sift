@@ -1,0 +1,55 @@
+# OS & IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Local secrets, cookies, runtime data & logs
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.db-shm
+*.db-wal
+*.log
+/cookies/
+/logs/
+/config.json
+/Download/
+
+# Telegram built-in API credentials (optional embed at build time)
+pan/internal/provider/telegram/builtin/api.txt
+
+# Build outputs & bundled third-party binaries
+/dist/
+/build/
+/ffmpeg/
+/pan/bin/
+*.dmg
+*.zip
+*.exe
+*.dll
+*.bak
+
+# Tauri 2 + React/TS desktop artifacts
+/desktop/node_modules/
+/desktop/dist/
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/
+/desktop/src-tauri/resources/
+
+# AI agent workflow docs, handover notes & local agent configs
+.agents/
+.claude/
+.codex/
+.cursor/
+.gemini/
+AGENTS.md
+CLAUDE.md
+*交接报告*.md
+*执行计划*.md
+*审查报告*.md

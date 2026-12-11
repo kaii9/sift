@@ -1,0 +1,2129 @@
+package sift
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"pandl/internal/fsutil"
+)
+
+type QualityOption struct {
+	Index    int    `json:"index"`
+	Label    string `json:"label"`
+	Tag      string `json:"tag"`
+	Format   string `json:"format"`
+	Kind     string `json:"kind"` // video | audio | gallery
+	Res      int    `json:"res"`
+	Size     int64  `json:"size"`
+	SizeText string `json:"sizeText"`
+	Convert  string `json:"convert"`
+}
+
+type CollectionBrief struct {
+	CollectionID string `json:"collectionId,omitempty"`
+	Title        string `json:"title"`
+	Kind         string `json:"kind"`
+	Summary      string `json:"summary"`
+	Count        int    `json:"count"`
+	Lazy         bool   `json:"lazy"`
+}
+
+type ParsedVideo struct {
+	VideoID          string            `json:"videoId"`
+	URL              string            `json:"url"`
+	WebpageURL       string            `json:"webpageUrl"`
+	Title            string            `json:"title"`
+	Platform         string            `json:"platform"`
+	Duration         float64           `json:"duration"`
+	Uploader         string            `json:"uploader"`
+	Thumbnail        string            `json:"thumbnail"`
+	ThumbKey         string            `json:"thumbKey"`
+	ThumbData        string            `json:"thumbData"`
+	ContentType      string            `json:"contentType"`
+	Locked           string            `json:"locked"`
+	IsGallery        bool              `json:"isGallery"`
+	GallerySummary   string            `json:"gallerySummary"`
+	GalleryCount     int               `json:"galleryCount"`
+	HasDanmaku       bool              `json:"hasDanmaku"`
+	HasSubs          bool              `json:"hasSubs"`
+	SubCount         int               `json:"subCount"`
+	CommentSupported bool              `json:"commentSupported"`
+	Options          []QualityOption   `json:"options"`
+	Collection       *CollectionBrief  `json:"collection"`
+	Downloaded       []HistoryLookup   `json:"downloaded"`
+	VKey             string            `json:"-"`
+	ExtraHeaders     map[string]string `json:"-"`
+	ExtraCookies     []NetscapeCookie  `json:"-"`
+	BiliCID          int64             `json:"-"`
+	PostMeta         PostMeta          `json:"-"`
+	GalleryImages    []GalleryImage    `json:"-"`
+	NativeStreams    []DirectStream    `json:"-"`
+	NativeBGM        *DirectStream     `json:"-"`
+}
+
+type CollectionEntry struct {
+	Index     int     `json:"index"`
+	ID        string  `json:"id"`
+	Title     string  `json:"title"`
+	URL       string  `json:"url"`
+	Duration  float64 `json:"duration"`
+	Uploader  string  `json:"uploader"`
+	Thumbnail string  `json:"thumbnail"`
+	Selected  bool    `json:"selected"`
+}
+
+type CollectionSource struct {
+	Key   string `json:"key"`
+	Label string `json:"label"`
+	Count int    `json:"count"`
+}
+
+type ParsedCollection struct {
+	CollectionID string             `json:"collectionId"`
+	Title        string             `json:"title"`
+	Platform     string             `json:"platform"`
+	Kind         string             `json:"kind"`
+	Summary      string             `json:"summary"`
+	Lazy         bool               `json:"lazy"`
+	ActiveSource string             `json:"activeSource"`
+	Sources      []CollectionSource `json:"sources"`
+	Entries      []CollectionEntry  `json:"entries"`
+	// Internal metadata for switching Bilibili sources or lazy loading
+	BiliMID     string       `json:"-"`
+	BiliSources []biliSource `json:"-"`
+	LazyURL     string       `json:"-"`
+}
+
+type MediaTask struct {
+	ID          string    `json:"id"`
+	NumericID   int64     `json:"numericId"`
+	Engine      string    `json:"engine"`
+	Title       string    `json:"title"`
+	Platform    string    `json:"platform"`
+	Uploader    string    `json:"uploader"`
+	URL         string    `json:"url"`
+	Thumbnail   string    `json:"thumbnail"`
+	ThumbKey    string    `json:"thumbKey"`
+	ThumbData   string    `json:"thumbData"`
+	Quality     string    `json:"quality"`
+	OptionLabel string    `json:"optionLabel"`
+	Kind        string    `json:"kind"`
+	Status      string    `json:"status"`
+	StatusText  string    `json:"statusText"`
+	Stage       string    `json:"stage"`
+	Progress    float64   `json:"progress"`
+	Speed       float64   `json:"speed"`
+	ETA         *float64  `json:"eta"`
+	Downloaded  int64     `json:"downloaded"`
+	Total       int64     `json:"total"`
+	Filepath    string    `json:"filepath"`
+	OutDir      string    `json:"outDir"`
+	PackageDir  string    `json:"packageDir,omitempty"`
+	HistoryID   int64     `json:"historyId,omitempty"`
+	FileExists  bool      `json:"fileExists"`
+	Error       string    `json:"error"`
+	NeedsLogin  bool      `json:"needsLogin"`
+	SaveCover   bool      `json:"saveCover"`
+	SaveSubs    bool      `json:"saveSubs"`
+	SaveDanmaku bool      `json:"saveDanmaku"`
+	Section     []float64 `json:"section"`
+	Extras      []string  `json:"extras"`
+	BurnedPath  string    `json:"burnedPath"`
+
+	// Internal execution fields
+	vkey          string
+	option        QualityOption
+	precise       bool
+	overwrite     bool
+	cloudUpload   bool
+	extraHeaders  map[string]string
+	extraCookies  []NetscapeCookie
+	biliCID       int64
+	postMeta      PostMeta
+	galleryImages []GalleryImage
+	nativeStreams []DirectStream
+	nativeBGM     *DirectStream
+	cancelFn      context.CancelFunc
+	stopReason    string // "pause" | "cancel"
+	lastEmit      time.Time
+}
+
+var statusTextMap = map[string]string{
+	"queued":   "等待中",
+	"running":  "下载中",
+	"merging":  "处理中",
+	"paused":   "已暂停",
+	"done":     "已完成",
+	"exists":   "已存在",
+	"failed":   "失败",
+	"canceled": "已取消",
+}
+
+var platformNameMap = map[string]string{
+	"Youtube": "YouTube", "YoutubeTab": "YouTube", "BiliBili": "B站", "BilibiliBangumi": "B站番剧",
+	"BiliBiliPlayer": "B站", "BilibiliSpaceVideo": "B站", "Twitter": "X", "TwitterBroadcast": "X",
+	"TikTok": "TikTok", "Douyin": "抖音", "Kuaishou": "快手", "XiaoHongShu": "小红书",
+	"Instagram": "Instagram", "Weibo": "微博", "WeiboVideo": "微博", "Vimeo": "Vimeo",
+	"Facebook": "Facebook", "Reddit": "Reddit", "Twitch": "Twitch", "Generic": "网页",
+}
+
+// MediaEngine orchestrates yt-dlp parsing, quality selection, concurrent video downloads, and collections.
+type MediaEngine struct {
+	dataDir  string
+	settings *SettingsStore
+	secrets  *SecretStore
+	hist     *History
+	thumbs   *ThumbCache
+	bili     *BilibiliService
+	browser  *BrowserService
+	gdrive   *GDriveService
+	emit     func(event string, data any)
+
+	mu          sync.RWMutex
+	seq         atomic.Int64
+	videos      map[string]*ParsedVideo
+	collections map[string]*ParsedCollection
+	tasks       map[int64]*MediaTask
+	taskOrder   []int64
+
+	baseCtx   context.Context
+	stopBase  context.CancelFunc
+	limiter   *DynamicLimiter
+	parseSem  chan struct{}
+	ytdlpVer  string
+	ffmpegVer string
+}
+
+func NewMediaEngine(
+	dataDir string,
+	settings *SettingsStore,
+	secrets *SecretStore,
+	hist *History,
+	thumbs *ThumbCache,
+	bili *BilibiliService,
+	browser *BrowserService,
+	gdrive *GDriveService,
+	emit func(event string, data any),
+) *MediaEngine {
+	ctx, cancel := context.WithCancel(context.Background())
+	initLimit := 3
+	if settings != nil {
+		initLimit = settings.Get().MaxConcurrent
+	}
+	me := &MediaEngine{
+		dataDir:     dataDir,
+		settings:    settings,
+		secrets:     secrets,
+		hist:        hist,
+		thumbs:      thumbs,
+		bili:        bili,
+		browser:     browser,
+		gdrive:      gdrive,
+		emit:        emit,
+		videos:      map[string]*ParsedVideo{},
+		collections: map[string]*ParsedCollection{},
+		tasks:       map[int64]*MediaTask{},
+		baseCtx:     ctx,
+		stopBase:    cancel,
+		limiter:     NewDynamicLimiter(initLimit),
+		parseSem:    make(chan struct{}, 4),
+	}
+	go me.detectYtdlpVersion()
+	go me.detectFFmpegVersion()
+	return me
+}
+
+func (m *MediaEngine) SetMaxConcurrent(n int) {
+	if m.limiter != nil {
+		m.limiter.SetLimit(n)
+	}
+}
+
+func (m *MediaEngine) Shutdown() {
+	m.stopBase()
+}
+
+func (m *MediaEngine) detectYtdlpVersion() {
+	bin := FindBinary("yt-dlp")
+	if bin == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(m.baseCtx, 25*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "--version").Output()
+	if err == nil {
+		m.mu.Lock()
+		m.ytdlpVer = strings.TrimSpace(string(out))
+		m.mu.Unlock()
+	}
+}
+
+func (m *MediaEngine) detectFFmpegVersion() {
+	ff := FindBinary("ffmpeg")
+	if ff == "" {
+		return
+	}
+	if v := DetectFFmpegVersion(m.baseCtx, ff); v != "" {
+		m.mu.Lock()
+		m.ffmpegVer = v
+		m.mu.Unlock()
+	}
+}
+
+func (m *MediaEngine) FFmpegVersion() string {
+	m.mu.RLock()
+	v := m.ffmpegVer
+	m.mu.RUnlock()
+	if v != "" {
+		return v
+	}
+	m.detectFFmpegVersion()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ffmpegVer
+}
+
+func (m *MediaEngine) FFmpegVersionCached() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ffmpegVer
+}
+
+func (m *MediaEngine) YtdlpVersion() string {
+	m.mu.RLock()
+	v := m.ytdlpVer
+	m.mu.RUnlock()
+	if v != "" {
+		return v
+	}
+	m.detectYtdlpVersion()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.ytdlpVer
+}
+
+type ParseExtra struct {
+	Headers map[string]string `json:"headers,omitempty"`
+	Cookies []NetscapeCookie  `json:"cookies,omitempty"`
+	Title   string            `json:"title,omitempty"`
+	Page    string            `json:"page,omitempty"`
+}
+
+func (m *MediaEngine) SubmitParse(urls []string, probe bool, extra *ParseExtra) (string, []string) {
+	jobID := fmt.Sprintf("job-%d", m.seq.Add(1))
+	clean := make([]string, 0, len(urls))
+	for _, u := range urls {
+		u = strings.TrimSpace(u)
+		if u != "" {
+			clean = append(clean, u)
+		}
+	}
+	for _, target := range clean {
+		u := target
+		go func() {
+			select {
+			case m.parseSem <- struct{}{}:
+				defer func() { <-m.parseSem }()
+			case <-m.baseCtx.Done():
+				return
+			}
+			m.parseOne(jobID, u, probe, extra)
+		}()
+	}
+	return jobID, clean
+}
+
+func (m *MediaEngine) parseOne(jobID, rawURL string, probe bool, extra *ParseExtra) {
+	s := m.settings.Get()
+
+	// 1. Check native Bilibili UP / Favorites / Series list first
+	if extra == nil && m.bili != nil && m.bili.IsListURL(rawURL) {
+		m.emit("parseStatus", map[string]any{"jobId": jobID, "url": rawURL, "text": "正在读取 B站 列表…"})
+		col, err := m.bili.FetchListCollection(m.baseCtx, rawURL, s.Proxy)
+		if err != nil {
+			m.emit("parseError", map[string]any{
+				"jobId": jobID, "url": rawURL,
+				"message": "读取 B站 列表失败：" + err.Error(), "raw": err.Error(),
+				"needsLogin": strings.Contains(err.Error(), "登录"), "looksOutdated": false, "sniffable": false,
+			})
+			return
+		}
+		colID := fmt.Sprintf("col-%d", m.seq.Add(1))
+		col.CollectionID = colID
+		m.mu.Lock()
+		m.collections[colID] = col
+		m.mu.Unlock()
+		m.emit("parseCollection", map[string]any{"jobId": jobID, "url": rawURL, "collection": col})
+		return
+	}
+
+	// 2. Native pure-Go pre-extractors (Douyin, Kuaishou, XiaoHongShu, TikTok Photo Mode)
+	var extraCookies []NetscapeCookie
+	if extra != nil {
+		extraCookies = extra.Cookies
+	}
+	allCookies := LoadAllCookies(m.secrets, m.dataDir, extraCookies)
+	var preNativeErr error
+	if extra == nil {
+		nctx, ncancel := context.WithTimeout(m.baseCtx, 35*time.Second)
+		nres, nerr := TryNativeExtractBeforeYtdlp(nctx, rawURL, s.Proxy, allCookies)
+		ncancel()
+		if nerr == nil && nres != nil {
+			v := m.buildParsedVideoFromNative(rawURL, nres, extra)
+			m.publishParsedVideo(jobID, rawURL, v, s.Proxy)
+			return
+		}
+		if nerr != nil {
+			preNativeErr = nerr
+			// Kuaishou is not supported by yt-dlp at all: report clear error immediately
+			if reKuaishouURL.MatchString(rawURL) {
+				m.emit("parseError", map[string]any{
+					"jobId": jobID, "url": rawURL,
+					"message": nerr.Error(), "raw": Redact(nerr.Error()),
+					"needsLogin":    strings.Contains(nerr.Error(), "登录") || strings.Contains(nerr.Error(), "验证"),
+					"looksOutdated": false, "sniffable": true,
+				})
+				return
+			}
+		}
+	}
+
+	ytdlp := FindBinary("yt-dlp")
+	if ytdlp == "" {
+		// Still attempt post-yt-dlp native fallback for social posts
+		if extra == nil {
+			fctx, fcancel := context.WithTimeout(m.baseCtx, 25*time.Second)
+			fres, ferr := TryNativeExtractFallback(fctx, rawURL, s.Proxy, allCookies)
+			fcancel()
+			if ferr == nil && fres != nil {
+				v := m.buildParsedVideoFromNative(rawURL, fres, extra)
+				m.publishParsedVideo(jobID, rawURL, v, s.Proxy)
+				return
+			}
+		}
+		m.emit("parseError", map[string]any{
+			"jobId": jobID, "url": rawURL,
+			"message": "未找到 yt-dlp 解析工具（请确认打包完整或已安装 yt-dlp）",
+			"raw":     "yt-dlp not found", "needsLogin": false, "looksOutdated": false, "sniffable": false,
+		})
+		return
+	}
+
+	ckFile, cleanupCk := WriteMergedCookieTemp(m.secrets, m.dataDir, extraCookies)
+	defer cleanupCk()
+
+	args := []string{
+		"--dump-single-json",
+		"--flat-playlist",
+		"--no-warnings",
+		"--ignore-no-formats-error",
+		"--socket-timeout", "20",
+	}
+	effProxy := firstNonEmpty(s.Proxy, SystemProxy())
+	if effProxy != "" {
+		args = append(args, "--proxy", effProxy)
+	}
+	if ckFile != "" {
+		args = append(args, "--cookies", ckFile)
+	} else if s.CookieMode == "file" && s.CookieFile != "" {
+		args = append(args, "--cookies", s.CookieFile)
+	} else if s.CookieMode == "browser" && s.CookieBrowser != "" {
+		args = append(args, "--cookies-from-browser", s.CookieBrowser)
+	}
+	ffDir := ""
+	if ff := FindBinary("ffmpeg"); ff != "" {
+		ffDir = filepath.Dir(ff)
+		args = append(args, "--ffmpeg-location", ffDir)
+	}
+	if rt := FindJSRuntime(); rt.Flag != "" {
+		args = append(args, "--no-js-runtimes", "--js-runtimes", rt.Flag)
+	}
+	if extra != nil {
+		for k, v := range extra.Headers {
+			if k != "" && v != "" && !strings.EqualFold(k, "cookie") {
+				args = append(args, "--add-header", k+":"+v)
+			}
+		}
+	}
+	args = append(args, rawURL)
+
+	ctx, cancel := context.WithTimeout(m.baseCtx, 75*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ytdlp, args...)
+	cmd.Env = buildToolEnv(ffDir, effProxy)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	trimmedOut := bytes.TrimSpace(stdout.Bytes())
+	handleFallbackOrError := func(rawErr string) {
+		if extra == nil {
+			fctx, fcancel := context.WithTimeout(m.baseCtx, 25*time.Second)
+			fres, ferr := TryNativeExtractFallback(fctx, rawURL, s.Proxy, allCookies)
+			fcancel()
+			if ferr == nil && fres != nil {
+				v := m.buildParsedVideoFromNative(rawURL, fres, extra)
+				m.publishParsedVideo(jobID, rawURL, v, s.Proxy)
+				return
+			}
+			// Check whether an extensionless HTTP link actually serves a direct downloadable file
+			if okDirect, fname, fsize := ProbeDirectHTTPFile(m.baseCtx, rawURL, s.Proxy); okDirect {
+				m.emit("directFileDetected", map[string]any{
+					"jobId":    jobID,
+					"url":      rawURL,
+					"fileName": fname,
+					"size":     fsize,
+				})
+				return
+			}
+		}
+		if preNativeErr != nil {
+			m.emit("parseError", map[string]any{
+				"jobId": jobID, "url": rawURL,
+				"message": preNativeErr.Error(), "raw": Redact(preNativeErr.Error()),
+				"needsLogin":    strings.Contains(preNativeErr.Error(), "登录") || strings.Contains(preNativeErr.Error(), "cookie"),
+				"looksOutdated": false, "sniffable": true,
+			})
+			return
+		}
+		msg, needsLogin, looksOutdated, sniffable := classifyYtdlpError(rawErr, rawURL, extra != nil)
+		m.emit("parseError", map[string]any{
+			"jobId": jobID, "url": rawURL,
+			"message": msg, "raw": Redact(rawErr),
+			"needsLogin": needsLogin, "looksOutdated": looksOutdated, "sniffable": sniffable,
+		})
+	}
+
+	if err != nil && (len(trimmedOut) == 0 || bytes.Equal(trimmedOut, []byte("null"))) {
+		rawErr := strings.TrimSpace(stderr.String())
+		if rawErr == "" {
+			rawErr = err.Error()
+		}
+		handleFallbackOrError(rawErr)
+		return
+	}
+
+	var info ytdlpInfo
+	if jerr := json.Unmarshal(trimmedOut, &info); jerr != nil {
+		handleFallbackOrError("解析输出格式异常：" + jerr.Error())
+		return
+	}
+	if info.ID == "" && info.Title == "" && len(info.Formats) == 0 && len(info.Entries) == 0 {
+		rawErr := strings.TrimSpace(stderr.String())
+		if rawErr == "" && err != nil {
+			rawErr = err.Error()
+		}
+		if rawErr == "" {
+			rawErr = "未提取到有效媒体信息"
+		}
+		handleFallbackOrError(rawErr)
+		return
+	}
+
+	// Playlist / Multi-entry result
+	if info.Type == "playlist" && len(info.Entries) > 0 {
+		var refs []CollectionEntry
+		for idx, e := range info.Entries {
+			eu := firstNonEmpty(e.WebpageURL, e.URL)
+			if eu == "" {
+				continue
+			}
+			refs = append(refs, CollectionEntry{
+				Index:     idx,
+				ID:        firstNonEmpty(e.ID, strconv.Itoa(idx)),
+				Title:     firstNonEmpty(e.Title, eu),
+				URL:       eu,
+				Duration:  e.Duration,
+				Uploader:  firstNonEmpty(e.Uploader, e.Channel),
+				Thumbnail: e.Thumbnail,
+			})
+		}
+		if len(refs) == 0 {
+			m.emit("parseError", map[string]any{
+				"jobId": jobID, "url": rawURL, "message": "播放列表为空", "raw": "",
+				"needsLogin": false, "looksOutdated": false, "sniffable": false,
+			})
+			return
+		}
+		colID := fmt.Sprintf("col-%d", m.seq.Add(1))
+		plat := mapPlatformName(info.ExtractorKey, info.Extractor)
+		col := &ParsedCollection{
+			CollectionID: colID,
+			Title:        firstNonEmpty(info.Title, "播放列表"),
+			Platform:     plat,
+			Kind:         "播放列表",
+			Summary:      fmt.Sprintf("共 %d 项", len(refs)),
+			Entries:      refs,
+		}
+		m.mu.Lock()
+		m.collections[colID] = col
+		m.mu.Unlock()
+		m.emit("parseCollection", map[string]any{"jobId": jobID, "url": rawURL, "collection": col})
+		return
+	}
+
+	video := m.buildParsedVideo(rawURL, &info, s, extra)
+	m.publishParsedVideo(jobID, rawURL, video, s.Proxy)
+}
+
+func (m *MediaEngine) publishParsedVideo(jobID, rawURL string, video *ParsedVideo, proxy string) {
+	m.mu.Lock()
+	m.videos[video.VideoID] = video
+	m.mu.Unlock()
+
+	optTag := ""
+	if len(video.Options) > 0 {
+		optTag = video.Options[0].Tag
+	}
+	_, _ = m.hist.AddParse(
+		"video", video.VKey, video.Title, video.Platform, video.Uploader, video.WebpageURL,
+		optTag, video.GalleryCount, 0, video.Thumbnail, video.ContentType,
+	)
+
+	m.emit("parseResult", map[string]any{"jobId": jobID, "url": rawURL, "video": video})
+
+	// Async background thumbnail fetch & cache push
+	if video.Thumbnail != "" && video.ThumbData == "" {
+		go func(v *ParsedVideo, p string) {
+			res := m.thumbs.Fetch(m.baseCtx, v.Thumbnail, v.WebpageURL, v.ThumbKey, "", p)
+			if res.DataURI != "" {
+				m.mu.Lock()
+				v.ThumbData = res.DataURI
+				m.mu.Unlock()
+				m.emit("thumbReady", map[string]any{
+					"thumbKey": res.ThumbKey,
+					"url":      res.ThumbURL,
+					"dataUri":  res.DataURI,
+				})
+			}
+		}(video, proxy)
+	}
+}
+
+func (m *MediaEngine) buildParsedVideoFromNative(rawURL string, res *NativeExtractResult, extra *ParseExtra) *ParsedVideo {
+	vidID := fmt.Sprintf("vid-%d", m.seq.Add(1))
+	pageURL := firstNonEmpty(res.Post.WebpageURL, rawURL)
+	title := firstNonEmpty(res.Post.Title, rawURL)
+	thumb := res.Thumbnail
+	tKey := ThumbKey(firstNonEmpty(thumb, pageURL))
+	tData := m.thumbs.ReadCached(tKey)
+
+	var opts []QualityOption
+	ctype := "video"
+	summary := ""
+	if res.IsGallery {
+		ctype = "gallery"
+		opts = buildGalleryOptions(res)
+		summary = gallerySummaryText(res.Images)
+	} else {
+		opts = buildNativeVideoOptions(res)
+	}
+	var extraCookies []NetscapeCookie
+	if extra != nil {
+		extraCookies = extra.Cookies
+	}
+	return &ParsedVideo{
+		VideoID:          vidID,
+		URL:              rawURL,
+		WebpageURL:       pageURL,
+		Title:            title,
+		Platform:         res.Platform,
+		Duration:         res.Duration,
+		Uploader:         res.Post.Author,
+		Thumbnail:        thumb,
+		ThumbKey:         tKey,
+		ThumbData:        tData,
+		ContentType:      ctype,
+		IsGallery:        res.IsGallery,
+		GallerySummary:   summary,
+		GalleryCount:     len(res.Images),
+		CommentSupported: IsCommentSupported(pageURL),
+		Options:          opts,
+		Downloaded:       m.hist.Lookup(res.VKey),
+		VKey:             res.VKey,
+		ExtraHeaders:     res.ExtraHeaders,
+		ExtraCookies:     extraCookies,
+		PostMeta:         res.Post,
+		GalleryImages:    res.Images,
+		NativeStreams:    res.Streams,
+		NativeBGM:        res.BGM,
+	}
+}
+
+type ytdlpFormat struct {
+	FormatID   string  `json:"format_id"`
+	Ext        string  `json:"ext"`
+	VCodec     string  `json:"vcodec"`
+	ACodec     string  `json:"acodec"`
+	Width      int     `json:"width"`
+	Height     int     `json:"height"`
+	FPS        float64 `json:"fps"`
+	TBR        float64 `json:"tbr"`
+	VBR        float64 `json:"vbr"`
+	ABR        float64 `json:"abr"`
+	Filesize   int64   `json:"filesize"`
+	FilesizeAp int64   `json:"filesize_approx"`
+	DynamicRng string  `json:"dynamic_range"`
+	FormatNote string  `json:"format_note"`
+}
+
+type ytdlpInfo struct {
+	Type              string                 `json:"_type"`
+	ID                string                 `json:"id"`
+	Title             string                 `json:"title"`
+	Extractor         string                 `json:"extractor"`
+	ExtractorKey      string                 `json:"extractor_key"`
+	WebpageURL        string                 `json:"webpage_url"`
+	URL               string                 `json:"url"`
+	Duration          float64                `json:"duration"`
+	Uploader          string                 `json:"uploader"`
+	Channel           string                 `json:"channel"`
+	Thumbnail         string                 `json:"thumbnail"`
+	Thumbnails        []struct{ URL string } `json:"thumbnails"`
+	Formats           []ytdlpFormat          `json:"formats"`
+	Subtitles         map[string]any         `json:"subtitles"`
+	AutomaticCaptions map[string]any         `json:"automatic_captions"`
+	Entries           []ytdlpInfo            `json:"entries"`
+	CID               int64                  `json:"cid"`
+}
+
+func mapPlatformName(key, ext string) string {
+	if v, ok := platformNameMap[key]; ok {
+		return v
+	}
+	if v, ok := platformNameMap[ext]; ok {
+		return v
+	}
+	return firstNonEmpty(key, ext, "网页")
+}
+
+func (m *MediaEngine) buildParsedVideo(rawURL string, info *ytdlpInfo, s Settings, extra *ParseExtra) *ParsedVideo {
+	vidID := fmt.Sprintf("vid-%d", m.seq.Add(1))
+	pageURL := firstNonEmpty(info.WebpageURL, rawURL)
+	title := firstNonEmpty(info.Title, info.ID, rawURL)
+	if extra != nil && extra.Title != "" {
+		title = extra.Title
+	}
+	if extra != nil && extra.Page != "" {
+		pageURL = extra.Page
+	}
+	thumb := info.Thumbnail
+	if thumb == "" {
+		for i := len(info.Thumbnails) - 1; i >= 0; i-- {
+			if info.Thumbnails[i].URL != "" {
+				thumb = info.Thumbnails[i].URL
+				break
+			}
+		}
+	}
+	if strings.HasPrefix(thumb, "//") {
+		thumb = "https:" + thumb
+	}
+	plat := mapPlatformName(info.ExtractorKey, info.Extractor)
+	vkey := fmt.Sprintf("%s:%s", firstNonEmpty(info.ExtractorKey, info.Extractor, "web"), firstNonEmpty(info.ID, pageURL))
+	tKey := ThumbKey(firstNonEmpty(thumb, pageURL))
+	tData := m.thumbs.ReadCached(tKey)
+
+	subCount := len(info.Subtitles)
+	if subCount == 0 && len(info.AutomaticCaptions) > 0 {
+		for k := range info.AutomaticCaptions {
+			if strings.HasPrefix(k, "zh") || strings.HasPrefix(k, "en") {
+				subCount++
+			}
+		}
+	}
+	hasDanmaku := plat == "B站" || plat == "B站番剧"
+	opts := buildQualityOptions(info, s.CodecPreference, s.ShowHDR)
+	var extraHeaders map[string]string
+	var extraCookies []NetscapeCookie
+	if extra != nil {
+		extraHeaders = extra.Headers
+		extraCookies = extra.Cookies
+	}
+
+	return &ParsedVideo{
+		VideoID:          vidID,
+		URL:              rawURL,
+		WebpageURL:       pageURL,
+		Title:            title,
+		Platform:         plat,
+		Duration:         info.Duration,
+		Uploader:         firstNonEmpty(info.Uploader, info.Channel),
+		Thumbnail:        thumb,
+		ThumbKey:         tKey,
+		ThumbData:        tData,
+		ContentType:      "video",
+		HasDanmaku:       hasDanmaku,
+		HasSubs:          subCount > 0,
+		SubCount:         subCount,
+		CommentSupported: IsCommentSupported(pageURL),
+		Options:          opts,
+		Downloaded:       m.hist.Lookup(vkey),
+		VKey:             vkey,
+		ExtraHeaders:     extraHeaders,
+		ExtraCookies:     extraCookies,
+		BiliCID:          info.CID,
+	}
+}
+
+func formatSizeBytes(f ytdlpFormat, dur float64) int64 {
+	if f.Filesize > 0 {
+		return f.Filesize
+	}
+	if f.FilesizeAp > 0 {
+		return f.FilesizeAp
+	}
+	br := f.TBR
+	if br <= 0 {
+		br = f.VBR + f.ABR
+	}
+	if br > 0 && dur > 0 {
+		return int64(br * 1000 / 8 * dur)
+	}
+	return 0
+}
+
+func fmtBytes(n int64) string {
+	if n <= 0 {
+		return ""
+	}
+	units := []string{"B", "KB", "MB", "GB", "TB"}
+	v := float64(n)
+	i := 0
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	if i == 0 {
+		return fmt.Sprintf("%.0f B", v)
+	}
+	if v < 100 {
+		return fmt.Sprintf("%.1f %s", v, units[i])
+	}
+	return fmt.Sprintf("%.0f %s", v, units[i])
+}
+
+func codecFamily(vc string) string {
+	c := strings.ToLower(vc)
+	switch {
+	case strings.HasPrefix(c, "avc"), strings.Contains(c, "h264"):
+		return "H.264"
+	case strings.HasPrefix(c, "hev"), strings.HasPrefix(c, "hvc"), strings.Contains(c, "265"):
+		return "HEVC"
+	case strings.HasPrefix(c, "av01"), strings.Contains(c, "av1"):
+		return "AV1"
+	case strings.HasPrefix(c, "vp9"), strings.HasPrefix(c, "vp09"):
+		return "VP9"
+	default:
+		return ""
+	}
+}
+
+func resLabel(h int) string {
+	switch {
+	case h >= 4300:
+		return "8K"
+	case h >= 2100:
+		return "4K"
+	case h >= 1400:
+		return "2K"
+	case h >= 1000:
+		return "1080P"
+	case h >= 700:
+		return "720P"
+	case h >= 460:
+		return "480P"
+	case h > 0:
+		return fmt.Sprintf("%dP", h)
+	default:
+		return "默认画质"
+	}
+}
+
+func buildQualityOptions(info *ytdlpInfo, codecPref string, showHDR bool) []QualityOption {
+	var bestAudio *ytdlpFormat
+	for i := range info.Formats {
+		f := &info.Formats[i]
+		if (f.VCodec == "" || f.VCodec == "none") && f.ACodec != "" && f.ACodec != "none" {
+			if bestAudio == nil || f.ABR > bestAudio.ABR || (f.ABR == bestAudio.ABR && f.TBR > bestAudio.TBR) {
+				bestAudio = f
+			}
+		}
+	}
+	audioSize := int64(0)
+	if bestAudio != nil {
+		audioSize = formatSizeBytes(*bestAudio, info.Duration)
+	}
+
+	type bucketKey struct {
+		res int
+		hdr bool
+	}
+	bestByBucket := map[bucketKey]ytdlpFormat{}
+
+	codecScore := func(f ytdlpFormat) float64 {
+		fam := codecFamily(f.VCodec)
+		score := f.TBR
+		if score <= 0 {
+			score = f.VBR
+		}
+		switch codecPref {
+		case "compat":
+			if fam == "H.264" {
+				score += 1e6
+			} else if fam == "HEVC" {
+				score += 5e5
+			}
+		case "quality":
+			if fam == "AV1" {
+				score += 1e6
+			} else if fam == "VP9" || fam == "HEVC" {
+				score += 5e5
+			}
+		}
+		if f.FPS >= 50 {
+			score += 2e4
+		}
+		return score
+	}
+
+	for _, f := range info.Formats {
+		if f.VCodec == "none" && f.Height == 0 {
+			continue
+		}
+		shortSide := f.Height
+		if f.Width > 0 && f.Height > 0 && f.Width < f.Height {
+			shortSide = f.Width
+		}
+		if shortSide <= 0 {
+			continue
+		}
+		isHDR := f.DynamicRng != "" && strings.ToUpper(f.DynamicRng) != "SDR"
+		if isHDR && !showHDR {
+			continue
+		}
+		// Normalize bucket resolution
+		bRes := shortSide
+		switch {
+		case shortSide >= 4200:
+			bRes = 4320
+		case shortSide >= 2000:
+			bRes = 2160
+		case shortSide >= 1380:
+			bRes = 1440
+		case shortSide >= 1000:
+			bRes = 1080
+		case shortSide >= 680:
+			bRes = 720
+		case shortSide >= 460:
+			bRes = 480
+		case shortSide >= 340:
+			bRes = 360
+		}
+		bk := bucketKey{res: bRes, hdr: isHDR}
+		if prev, exists := bestByBucket[bk]; !exists || codecScore(f) > codecScore(prev) {
+			bestByBucket[bk] = f
+		}
+	}
+
+	type kv struct {
+		k bucketKey
+		f ytdlpFormat
+	}
+	var buckets []kv
+	for k, f := range bestByBucket {
+		buckets = append(buckets, kv{k, f})
+	}
+	sort.Slice(buckets, func(i, j int) bool {
+		if buckets[i].k.res != buckets[j].k.res {
+			return buckets[i].k.res > buckets[j].k.res
+		}
+		return buckets[i].k.hdr && !buckets[j].k.hdr
+	})
+
+	var opts []QualityOption
+	for _, b := range buckets {
+		f := b.f
+		fmtSpec := f.FormatID
+		totalSz := formatSizeBytes(f, info.Duration)
+		if (f.ACodec == "" || f.ACodec == "none") && bestAudio != nil {
+			fmtSpec = f.FormatID + "+" + bestAudio.FormatID
+			totalSz += audioSize
+		}
+		tag := resLabel(b.k.res)
+		if f.FPS >= 55 {
+			tag += fmt.Sprintf("%.0f", math.Round(f.FPS))
+		}
+		if b.k.hdr {
+			tag += " HDR"
+		}
+		parts := []string{tag}
+		if fam := codecFamily(f.VCodec); fam != "" {
+			parts = append(parts, fam)
+		}
+		szTxt := fmtBytes(totalSz)
+		if szTxt != "" {
+			parts = append(parts, szTxt)
+		}
+		opts = append(opts, QualityOption{
+			Index:    len(opts),
+			Label:    strings.Join(parts, " · "),
+			Tag:      tag,
+			Format:   fmtSpec,
+			Kind:     "video",
+			Res:      b.k.res,
+			Size:     totalSz,
+			SizeText: szTxt,
+		})
+	}
+
+	if len(opts) == 0 {
+		opts = append(opts, QualityOption{
+			Index:  0,
+			Label:  "最佳画质（自动合并）",
+			Tag:    "最佳画质",
+			Format: "bestvideo+bestaudio/best",
+			Kind:   "video",
+			Res:    1080,
+		})
+	}
+
+	// Audio-only options
+	if bestAudio != nil {
+		szTxt := fmtBytes(audioSize)
+		m4aLabel := "仅音频 · 原轨"
+		if szTxt != "" {
+			m4aLabel += " · " + szTxt
+		}
+		opts = append(opts, QualityOption{
+			Index:    len(opts),
+			Label:    m4aLabel,
+			Tag:      "仅音频",
+			Format:   bestAudio.FormatID,
+			Kind:     "audio",
+			Size:     audioSize,
+			SizeText: szTxt,
+		})
+		opts = append(opts, QualityOption{
+			Index:   len(opts),
+			Label:   "仅音频 · MP3",
+			Tag:     "MP3",
+			Format:  bestAudio.FormatID,
+			Kind:    "audio",
+			Size:    audioSize,
+			Convert: "mp3",
+		})
+	}
+	return opts
+}
+
+var (
+	reLoginErr    = regexp.MustCompile(`(?i)log ?in|logged|sign in|cookies|authentication|premium member|会员|not a bot|private video|age.?restrict|members.only`)
+	reOutdatedErr = regexp.MustCompile(`(?i)unable to extract|requested format is not available|signature extraction failed`)
+)
+
+func classifyYtdlpError(raw, rawURL string, isExtra bool) (msg string, needsLogin, looksOutdated, sniffable bool) {
+	needsLogin = reLoginErr.MatchString(raw)
+	looksOutdated = reOutdatedErr.MatchString(raw)
+	switch {
+	case strings.Contains(raw, "Unsupported URL"):
+		msg = "暂不支持直接解析此网站，可尝试使用「网页嗅探」捕获视频流"
+		sniffable = !isExtra && strings.HasPrefix(rawURL, "http")
+	case strings.Contains(strings.ToLower(raw), "not a bot"):
+		msg = "YouTube 暂时拦截了当前节点，建议切换代理或在「账号中心」登录 YouTube"
+		needsLogin = true
+	case needsLogin:
+		msg = "该内容需要登录后访问（点击「去登录」或在账号中心完成登录）"
+	case strings.Contains(raw, "HTTP Error 403") || strings.Contains(raw, "Forbidden"):
+		msg = "服务器拒绝访问 (403)：可稍后重试或在账号中心登录该网站"
+		needsLogin = true
+	case strings.Contains(raw, "HTTP Error 404"):
+		msg = "资源不存在或已被删除 (404)"
+	case strings.Contains(raw, "HTTP Error 429"):
+		msg = "请求过于频繁 (429)，请稍后再试"
+	case containsAny(strings.ToLower(raw), "timed out", "timeout", "connection", "proxyerror", "ssl"):
+		msg = "网络连接失败：请检查网络或代理设置"
+	case looksOutdated:
+		msg = "该网站页面可能已改版，可稍后升级 Sift 或尝试网页嗅探"
+		sniffable = !isExtra && strings.HasPrefix(rawURL, "http")
+	default:
+		clean := strings.TrimSpace(strings.TrimPrefix(raw, "ERROR:"))
+		if len(clean) > 140 {
+			clean = clean[:140] + "…"
+		}
+		if clean == "" {
+			clean = "解析失败"
+		}
+		msg = clean
+	}
+	return
+}
+
+// ---------------------------------------------------------------- Download Queue
+
+type DownloadRequest struct {
+	VideoID     string    `json:"videoId"`
+	OptionIndex int       `json:"optionIndex"`
+	OutDir      string    `json:"outDir"`
+	SaveCover   *bool     `json:"saveCover"`
+	SaveSubs    *bool     `json:"saveSubs"`
+	SaveDanmaku *bool     `json:"saveDanmaku"`
+	Overwrite   bool      `json:"overwrite"`
+	Section     []float64 `json:"section"`
+	Precise     bool      `json:"precise"`
+	CloudUpload *bool     `json:"cloudUpload"`
+}
+
+func (m *MediaEngine) AddDownload(req DownloadRequest) (*MediaTask, error) {
+	m.mu.RLock()
+	video := m.videos[req.VideoID]
+	m.mu.RUnlock()
+	if video == nil {
+		return nil, errors.New("解析结果已失效，请重新解析链接")
+	}
+	if req.OptionIndex < 0 || req.OptionIndex >= len(video.Options) {
+		return nil, errors.New("所选清晰度无效")
+	}
+	opt := video.Options[req.OptionIndex]
+	s := m.settings.Get()
+	outDir := strings.TrimSpace(req.OutDir)
+	if outDir == "" {
+		outDir = s.DownloadDir
+	}
+	if s.Subfolder == "platform" && video.Platform != "" {
+		outDir = filepath.Join(outDir, fsutil.SanitizeName(video.Platform))
+	} else if s.Subfolder == "platform_uploader" && video.Platform != "" {
+		sub := fsutil.SanitizeName(video.Platform)
+		if video.Uploader != "" {
+			sub = filepath.Join(sub, fsutil.SanitizeName(video.Uploader))
+		}
+		outDir = filepath.Join(outDir, sub)
+	}
+
+	kindLabel := "视频"
+	switch {
+	case len(req.Section) == 2 && req.Section[1] > req.Section[0] && req.Section[0] >= 0:
+		kindLabel = "视频片段"
+	case opt.Kind == "audio":
+		kindLabel = "音频"
+	case opt.Kind == "gallery" || video.IsGallery:
+		kindLabel = "图文"
+	}
+	pkgDir := filepath.Join(outDir, fsutil.BuildPackageDirName(firstNonEmpty(video.Platform, "媒体"), kindLabel, video.Title))
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		return nil, err
+	}
+
+	saveCover := s.SaveCover
+	if req.SaveCover != nil {
+		saveCover = *req.SaveCover
+	}
+	saveSubs := s.SaveSubs
+	if req.SaveSubs != nil {
+		saveSubs = *req.SaveSubs
+	}
+	saveDanmaku := s.SaveDanmaku
+	if req.SaveDanmaku != nil {
+		saveDanmaku = *req.SaveDanmaku
+	}
+	cloudUp := s.CloudUpload
+	if req.CloudUpload != nil {
+		cloudUp = *req.CloudUpload
+	}
+
+	numID := m.seq.Add(1)
+	qualTag := opt.Tag
+	var section []float64
+	if len(req.Section) == 2 && req.Section[1] > req.Section[0] && req.Section[0] >= 0 {
+		section = []float64{req.Section[0], req.Section[1]}
+		qualTag = fmt.Sprintf("%s [片段 %s-%s]", opt.Tag, fmtSecTag(section[0]), fmtSecTag(section[1]))
+	}
+
+	task := &MediaTask{
+		ID:            fmt.Sprintf("vid-%d", numID),
+		NumericID:     numID,
+		Engine:        "media",
+		Title:         video.Title,
+		Platform:      video.Platform,
+		Uploader:      video.Uploader,
+		URL:           video.URL,
+		Thumbnail:     video.Thumbnail,
+		ThumbKey:      video.ThumbKey,
+		ThumbData:     video.ThumbData,
+		Quality:       qualTag,
+		OptionLabel:   opt.Label,
+		Kind:          opt.Kind,
+		Status:        "queued",
+		StatusText:    statusTextMap["queued"],
+		Total:         opt.Size,
+		OutDir:        pkgDir,
+		PackageDir:    pkgDir,
+		FileExists:    true,
+		SaveCover:     saveCover,
+		SaveSubs:      saveSubs,
+		SaveDanmaku:   saveDanmaku,
+		Section:       section,
+		Extras:        []string{},
+		vkey:          video.VKey,
+		option:        opt,
+		precise:       req.Precise,
+		overwrite:     req.Overwrite,
+		cloudUpload:   cloudUp,
+		extraHeaders:  video.ExtraHeaders,
+		extraCookies:  video.ExtraCookies,
+		biliCID:       video.BiliCID,
+		postMeta:      video.PostMeta,
+		galleryImages: video.GalleryImages,
+		nativeStreams: video.NativeStreams,
+		nativeBGM:     video.NativeBGM,
+	}
+
+	m.mu.Lock()
+	m.tasks[numID] = task
+	m.taskOrder = append([]int64{numID}, m.taskOrder...)
+	m.mu.Unlock()
+
+	m.emitTask(task, true)
+	go m.runTask(task)
+	return task, nil
+}
+
+func fmtSecTag(sec float64) string {
+	total := int(sec)
+	h := total / 3600
+	min := (total % 3600) / 60
+	s := total % 60
+	if h > 0 {
+		return fmt.Sprintf("%dh%02dm%02ds", h, min, s)
+	}
+	return fmt.Sprintf("%dm%02ds", min, s)
+}
+
+func (m *MediaEngine) ListTasks() []*MediaTask {
+	m.mu.RLock()
+	out := make([]*MediaTask, 0, len(m.taskOrder))
+	for _, id := range m.taskOrder {
+		if t := m.tasks[id]; t != nil {
+			cp := *t
+			out = append(out, &cp)
+		}
+	}
+	m.mu.RUnlock()
+	for _, cp := range out {
+		if (cp.Status == "done" || cp.Status == "exists") && cp.Filepath != "" {
+			_, err := os.Stat(cp.Filepath)
+			cp.FileExists = err == nil
+		} else {
+			cp.FileExists = true
+		}
+	}
+	return out
+}
+
+func (m *MediaEngine) parseTaskID(raw any) (int64, error) {
+	switch v := raw.(type) {
+	case string:
+		v = strings.TrimPrefix(v, "vid-")
+		return strconv.ParseInt(v, 10, 64)
+	case float64:
+		return int64(v), nil
+	case int64:
+		return v, nil
+	default:
+		return 0, errors.New("无效的任务 ID")
+	}
+}
+
+func (m *MediaEngine) PauseTask(rawID any) (*MediaTask, error) {
+	id, err := m.parseTaskID(rawID)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	t := m.tasks[id]
+	if t == nil {
+		m.mu.Unlock()
+		return nil, errors.New("任务不存在")
+	}
+	t.stopReason = "pause"
+	cancel := t.cancelFn
+	if t.Status == "queued" {
+		t.Status = "paused"
+		t.StatusText = statusTextMap["paused"]
+	}
+	cp := *t
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	m.emitTask(&cp, true)
+	return &cp, nil
+}
+
+func (m *MediaEngine) CancelTask(rawID any) (*MediaTask, error) {
+	id, err := m.parseTaskID(rawID)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	t := m.tasks[id]
+	if t == nil {
+		m.mu.Unlock()
+		return nil, errors.New("任务不存在")
+	}
+	t.stopReason = "cancel"
+	cancel := t.cancelFn
+	if t.Status == "queued" {
+		t.Status = "canceled"
+		t.StatusText = statusTextMap["canceled"]
+	}
+	cp := *t
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	m.emitTask(&cp, true)
+	return &cp, nil
+}
+
+func (m *MediaEngine) ResumeTask(rawID any) (*MediaTask, error) {
+	id, err := m.parseTaskID(rawID)
+	if err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	t := m.tasks[id]
+	if t == nil {
+		m.mu.Unlock()
+		return nil, errors.New("任务不存在")
+	}
+	if t.Status == "running" || t.Status == "queued" || t.Status == "merging" {
+		cp := *t
+		m.mu.Unlock()
+		return &cp, nil
+	}
+	t.stopReason = ""
+	t.Error = ""
+	t.Status = "queued"
+	t.StatusText = statusTextMap["queued"]
+	cp := *t
+	m.mu.Unlock()
+	m.emitTask(&cp, true)
+	go m.runTask(t)
+	return &cp, nil
+}
+
+func (m *MediaEngine) RemoveTask(rawID any, deleteFile, removeHistory bool) (bool, error) {
+	id, err := m.parseTaskID(rawID)
+	if err != nil {
+		return false, err
+	}
+	m.mu.Lock()
+	t := m.tasks[id]
+	if t == nil {
+		m.mu.Unlock()
+		return false, nil
+	}
+	t.stopReason = "cancel"
+	cancel := t.cancelFn
+	fp := t.Filepath
+	pkgDir := t.PackageDir
+	histID := t.HistoryID
+	isDone := t.Status == "done" || t.Status == "exists"
+	delete(m.tasks, id)
+	nextOrder := make([]int64, 0, len(m.taskOrder))
+	for _, oid := range m.taskOrder {
+		if oid != id {
+			nextOrder = append(nextOrder, oid)
+		}
+	}
+	m.taskOrder = nextOrder
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	deletedFile := false
+	if deleteFile && (fp != "" || pkgDir != "") {
+		dlRoot := m.settings.Get().DownloadDir
+		var derr error
+		deletedFile, derr = fsutil.SafeDeleteDownload(fp, pkgDir, dlRoot, true, TrashFile)
+		if derr != nil {
+			return false, derr
+		}
+	}
+	if removeHistory && isDone && m.hist != nil {
+		if histID > 0 {
+			m.hist.Delete(histID, false)
+		} else if fp != "" {
+			m.hist.DeleteByFilepath(fp)
+		}
+	}
+	return deletedFile, nil
+}
+
+func (m *MediaEngine) ClearDoneTasks() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	removed := 0
+	nextOrder := make([]int64, 0, len(m.taskOrder))
+	for _, id := range m.taskOrder {
+		t := m.tasks[id]
+		if t != nil && (t.Status == "done" || t.Status == "exists" || t.Status == "canceled") {
+			delete(m.tasks, id)
+			removed++
+		} else if t != nil {
+			nextOrder = append(nextOrder, id)
+		}
+	}
+	m.taskOrder = nextOrder
+	return removed
+}
+
+func (m *MediaEngine) RetryFailedTasks() int {
+	m.mu.RLock()
+	var ids []int64
+	for _, id := range m.taskOrder {
+		if t := m.tasks[id]; t != nil && t.Status == "failed" {
+			ids = append(ids, id)
+		}
+	}
+	m.mu.RUnlock()
+	for _, id := range ids {
+		_, _ = m.ResumeTask(id)
+	}
+	return len(ids)
+}
+
+func (m *MediaEngine) activeCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	n := 0
+	for _, t := range m.tasks {
+		if t.Status == "queued" || t.Status == "running" || t.Status == "merging" {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *MediaEngine) emitTask(t *MediaTask, force bool) {
+	m.mu.Lock()
+	now := time.Now()
+	if !force && t.Status == "running" && now.Sub(t.lastEmit) < 180*time.Millisecond {
+		m.mu.Unlock()
+		return
+	}
+	t.lastEmit = now
+	cp := *t
+	m.mu.Unlock()
+	m.emit("taskUpdate", map[string]any{"task": &cp})
+}
+
+func buildOutTemplate(tpl, qualTag string) string {
+	safeQ := fsutil.SanitizeName(qualTag)
+	switch tpl {
+	case "title":
+		return "%(title).100s.%(ext)s"
+	case "title_id":
+		return "%(title).80s [%(id)s].%(ext)s"
+	case "uploader_title":
+		return "%(uploader).30s - %(title).80s.%(ext)s"
+	default:
+		return fmt.Sprintf("%%(title).80s [%s].%%(ext)s", safeQ)
+	}
+}
+
+func (m *MediaEngine) runTask(t *MediaTask) {
+	// Dispatch gallery (Markdown + screenshot + images) & native streams directly in pure Go
+	if t.option.Kind == "gallery" || strings.HasPrefix(t.option.Format, "gallery") {
+		m.runGalleryTask(t)
+		return
+	}
+	if t.option.Format == "native-bgm" && t.nativeBGM != nil {
+		m.runDirectStreamTask(t, *t.nativeBGM)
+		return
+	}
+	if strings.HasPrefix(t.option.Format, "native-stream:") {
+		idx, err := strconv.Atoi(strings.TrimPrefix(t.option.Format, "native-stream:"))
+		if err == nil && idx >= 0 && idx < len(t.nativeStreams) {
+			m.runDirectStreamTask(t, t.nativeStreams[idx])
+			return
+		}
+	}
+
+	// Concurrency slot dynamically bounded by settings.MaxConcurrent (wakes immediately if paused/canceled while queued)
+	m.mu.Lock()
+	if t.stopReason == "pause" || t.stopReason == "cancel" {
+		m.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(m.baseCtx)
+	t.cancelFn = cancel
+	m.mu.Unlock()
+	defer cancel()
+
+	if !m.limiter.Acquire(ctx) {
+		return
+	}
+	defer m.limiter.Release()
+
+	s := m.settings.Get()
+	m.mu.Lock()
+	if t.stopReason == "pause" || t.stopReason == "cancel" {
+		m.mu.Unlock()
+		return
+	}
+	t.Status = "running"
+	t.StatusText = statusTextMap["running"]
+	t.Stage = "准备下载…"
+	m.mu.Unlock()
+	m.emitTask(t, true)
+
+	ytdlp := FindBinary("yt-dlp")
+	if ytdlp == "" {
+		m.failTask(t, "未找到 yt-dlp 工具", "")
+		return
+	}
+
+	ckFile, cleanupCk := WriteMergedCookieTemp(m.secrets, m.dataDir, t.extraCookies)
+	defer cleanupCk()
+
+	outtmpl := filepath.Join(t.OutDir, buildOutTemplate(s.FilenameTemplate, t.Quality))
+	args := []string{
+		"-f", t.option.Format,
+		"-o", outtmpl,
+		"--continue",
+		"--newline",
+		"--progress",
+		"--progress-delta", "0.2",
+		"--no-warnings",
+		"--concurrent-fragments", strconv.Itoa(max(1, s.FragmentThreads)),
+		"--progress-template", "download:SIFTPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.status)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(info.vcodec)s|%(info.acodec)s",
+		"--progress-template", "postprocess:SIFTPOST|%(progress.postprocessor)s|%(progress.status)s",
+		"--print", "after_move:SIFTPATH|%(filepath)s",
+	}
+	ffDir := ""
+	if ff := FindBinary("ffmpeg"); ff != "" {
+		ffDir = filepath.Dir(ff)
+		args = append(args, "--ffmpeg-location", ffDir)
+	}
+	if t.option.Convert == "mp3" {
+		args = append(args, "-x", "--audio-format", "mp3", "--audio-quality", "0")
+	} else if t.option.Kind == "video" {
+		args = append(args, "--merge-output-format", "mp4")
+	}
+	effProxy := firstNonEmpty(s.Proxy, SystemProxy())
+	if effProxy != "" {
+		args = append(args, "--proxy", effProxy)
+	}
+	if ckFile != "" {
+		args = append(args, "--cookies", ckFile)
+	} else if s.CookieMode == "file" && s.CookieFile != "" {
+		args = append(args, "--cookies", s.CookieFile)
+	} else if s.CookieMode == "browser" && s.CookieBrowser != "" {
+		args = append(args, "--cookies-from-browser", s.CookieBrowser)
+	}
+	rt := FindJSRuntime()
+	if rt.Flag != "" {
+		args = append(args, "--no-js-runtimes", "--js-runtimes", rt.Flag)
+	}
+	if t.SaveCover {
+		args = append(args, "--write-thumbnail")
+	}
+	if s.EmbedCover && t.option.Kind != "gallery" {
+		args = append(args, "--embed-thumbnail")
+	}
+	// Note: subtitles are downloaded in a separate best-effort pass after the main media finishes,
+	// so YouTube / platform HTTP 429 rate-limits on auto-translated timedtext captions never abort the video download.
+	if len(t.Section) == 2 {
+		args = append(args, "--download-sections", fmt.Sprintf("*%.2f-%.2f", t.Section[0], t.Section[1]))
+		if t.precise {
+			args = append(args, "--force-keyframes-at-cuts")
+		}
+	}
+	if t.overwrite {
+		args = append(args, "--force-overwrites")
+	}
+	for k, v := range t.extraHeaders {
+		if k != "" && v != "" && !strings.EqualFold(k, "cookie") {
+			args = append(args, "--add-header", k+":"+v)
+		}
+	}
+	args = append(args, t.URL)
+
+	cmd := exec.CommandContext(ctx, ytdlp, args...)
+	cmd.Env = buildToolEnv(ffDir, effProxy)
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		m.failTask(t, err.Error(), err.Error())
+		return
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		m.failTask(t, "启动下载失败："+err.Error(), err.Error())
+		return
+	}
+
+	var finalPath string
+	scanner := bufio.NewScanner(stdoutPipe)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if prog, ok := parseYtdlpProgressLine(line); ok {
+			m.mu.Lock()
+			if prog.Downloaded > 0 {
+				t.Downloaded = prog.Downloaded
+			}
+			if prog.Total > 0 {
+				t.Total = prog.Total
+			}
+			effTotal := prog.Total
+			if effTotal <= 0 {
+				effTotal = t.Total
+			}
+			if effTotal > 0 && prog.Downloaded > 0 {
+				t.Progress = math.Min(0.99, float64(prog.Downloaded)/float64(effTotal))
+			} else if prog.FragCount > 0 && prog.FragIndex > 0 {
+				t.Progress = math.Min(0.99, float64(prog.FragIndex)/float64(prog.FragCount))
+			}
+			if prog.Speed > 0 {
+				t.Speed = prog.Speed
+			} else if prog.Status == "finished" {
+				t.Speed = 0
+			}
+			if prog.HasETA {
+				v := prog.ETA
+				t.ETA = &v
+			} else if prog.Status == "finished" {
+				t.ETA = nil
+			}
+			if prog.Status == "finished" {
+				t.Status = "merging"
+				t.StatusText = statusTextMap["merging"]
+				t.Stage = "合并与后处理中…"
+				if t.Progress < 0.99 {
+					t.Progress = 0.99
+				}
+			} else {
+				t.Status = "running"
+				t.StatusText = statusTextMap["running"]
+				t.Stage = prog.StageLabel()
+			}
+			m.mu.Unlock()
+			m.emitTask(t, prog.Status == "finished")
+		} else if pp, ppStatus, ok := parseYtdlpPostprocessLine(line); ok {
+			m.mu.Lock()
+			t.Status = "merging"
+			t.StatusText = statusTextMap["merging"]
+			t.Speed = 0
+			t.ETA = nil
+			if t.Progress < 0.99 {
+				t.Progress = 0.99
+			}
+			t.Stage = postprocessorStageLabel(pp, ppStatus)
+			m.mu.Unlock()
+			m.emitTask(t, true)
+		} else if strings.HasPrefix(line, "SIFTPATH|") {
+			finalPath = strings.TrimSpace(strings.TrimPrefix(line, "SIFTPATH|"))
+		} else if strings.Contains(line, "[Merger]") || strings.Contains(line, "[ExtractAudio]") {
+			m.mu.Lock()
+			t.Status = "merging"
+			t.StatusText = statusTextMap["merging"]
+			t.Speed = 0
+			t.ETA = nil
+			t.Stage = "正在合并音视频…"
+			m.mu.Unlock()
+			m.emitTask(t, true)
+		}
+	}
+
+	waitErr := cmd.Wait()
+
+	m.mu.Lock()
+	stopReason := t.stopReason
+	m.mu.Unlock()
+
+	if stopReason == "pause" {
+		m.mu.Lock()
+		t.Status = "paused"
+		t.StatusText = statusTextMap["paused"]
+		t.Speed = 0
+		t.ETA = nil
+		t.Stage = "已暂停"
+		m.mu.Unlock()
+		m.emitTask(t, true)
+		return
+	}
+	if stopReason == "cancel" {
+		m.mu.Lock()
+		t.Status = "canceled"
+		t.StatusText = statusTextMap["canceled"]
+		t.Speed = 0
+		t.ETA = nil
+		t.Stage = "已取消"
+		m.mu.Unlock()
+		m.emitTask(t, true)
+		return
+	}
+	if waitErr != nil {
+		rawErr := strings.TrimSpace(stderrBuf.String())
+		if rawErr == "" {
+			rawErr = waitErr.Error()
+		}
+		msg, needsLogin, _, _ := classifyYtdlpError(rawErr, t.URL, false)
+		m.mu.Lock()
+		t.NeedsLogin = needsLogin
+		m.mu.Unlock()
+		m.failTask(t, msg, rawErr)
+		return
+	}
+
+	// Optional best-effort subtitle download pass (isolated so subtitle 429 never fails the main video)
+	if t.SaveSubs && finalPath != "" {
+		m.mu.Lock()
+		t.Status = "merging"
+		t.StatusText = statusTextMap["merging"]
+		t.Stage = "正在获取字幕…"
+		m.mu.Unlock()
+		m.emitTask(t, true)
+
+		savedSubs, rateLimited := m.downloadSubtitlesBestEffort(ctx, t, s, finalPath, ytdlp, ffDir, ckFile, effProxy, rt)
+		if len(savedSubs) > 0 {
+			m.mu.Lock()
+			t.Extras = append(t.Extras, savedSubs...)
+			m.mu.Unlock()
+		} else if rateLimited {
+			m.emit("log", map[string]any{
+				"level":   "warn",
+				"message": "字幕抓取触发平台限流 (429)，已跳过字幕并完整保留视频本体；如需 YouTube 字幕建议在账号中心登录或切换代理节点",
+			})
+		}
+	}
+
+	// Optional Bilibili XML -> ASS danmaku export (+ optional FFmpeg hard-sub burn-in)
+	if t.SaveDanmaku && (t.Platform == "B站" || t.Platform == "B站番剧") && finalPath != "" && m.bili != nil {
+		if assPath, err := m.bili.SaveDanmakuASS(ctx, t.URL, t.biliCID, finalPath, s.Proxy); err == nil && assPath != "" {
+			m.mu.Lock()
+			t.Extras = append(t.Extras, assPath)
+			m.mu.Unlock()
+
+			if s.BurnDanmaku && t.Kind == "video" {
+				m.mu.Lock()
+				t.Status = "merging"
+				t.StatusText = statusTextMap["merging"]
+				t.Speed = 0
+				t.ETA = nil
+				t.Stage = "正在烧录弹幕…"
+				m.mu.Unlock()
+				m.emitTask(t, true)
+
+				burnedPath, burnErr := BurnDanmakuVideo(
+					ctx,
+					finalPath,
+					assPath,
+					BurnDanmakuOptions{
+						FPS:          s.DanmakuFPS,
+						Allow4K60:    s.Danmaku4K60,
+						KeepOriginal: s.KeepOriginal,
+					},
+					func(pct int) {
+						m.mu.Lock()
+						t.Stage = fmt.Sprintf("正在烧录弹幕 (%d%%)…", pct)
+						m.mu.Unlock()
+						m.emitTask(t, false)
+					},
+				)
+				if burnErr == nil && burnedPath != "" {
+					m.mu.Lock()
+					t.BurnedPath = burnedPath
+					if s.KeepOriginal {
+						t.Extras = append(t.Extras, burnedPath)
+					}
+					m.mu.Unlock()
+					if !s.KeepOriginal {
+						_ = os.Remove(finalPath)
+						finalPath = burnedPath
+					}
+				} else if burnErr != nil && ctx.Err() == nil {
+					m.emit("log", map[string]any{
+						"level":   "warn",
+						"message": "弹幕烧录压制失败，已保留原视频与 .ass 外挂弹幕：" + burnErr.Error(),
+					})
+				}
+			}
+		}
+	}
+
+	var fsize int64
+	if finalPath != "" {
+		if st, err := os.Stat(finalPath); err == nil {
+			fsize = st.Size()
+		}
+	}
+
+	m.mu.Lock()
+	t.Status = "done"
+	t.StatusText = statusTextMap["done"]
+	t.Progress = 1.0
+	t.Speed = 0
+	t.ETA = nil
+	t.Stage = "已完成"
+	t.Filepath = finalPath
+	t.FileExists = true
+	if fsize > 0 {
+		t.Total = fsize
+		t.Downloaded = fsize
+	}
+	cp := *t
+	m.mu.Unlock()
+
+	ctype := "video"
+	if cp.Kind == "audio" {
+		ctype = "audio"
+	} else if cp.Kind == "gallery" {
+		ctype = "gallery"
+	}
+	recID, _ := m.hist.AddRecordWithPackage(
+		cp.vkey, cp.Title, cp.Platform, cp.Uploader, cp.URL, cp.Quality, cp.Filepath, cp.PackageDir,
+		cp.Total, "video", 0, cp.Thumbnail, ctype,
+	)
+	if recID > 0 {
+		m.mu.Lock()
+		t.HistoryID = recID
+		cp.HistoryID = recID
+		m.mu.Unlock()
+	}
+
+	m.emitTask(&cp, true)
+
+	allDone := m.activeCount() == 0
+	m.emit("taskDone", map[string]any{"task": &cp, "allDone": allDone})
+
+	if allDone && s.NotifySound {
+		PlayDoneSound()
+	}
+	if allDone && s.OpenDirWhenDone && cp.OutDir != "" {
+		_ = OpenPath(cp.OutDir)
+	}
+	if cp.cloudUpload && cp.Filepath != "" && m.gdrive != nil && m.gdrive.Connected() {
+		_, _ = m.gdrive.AddUpload(cp.Filepath, []string{"Sift", firstNonEmpty(cp.Platform, "视频")}, cp.Title, s.CloudKeepLocal)
+	}
+}
+
+func (m *MediaEngine) downloadSubtitlesBestEffort(
+	parentCtx context.Context,
+	t *MediaTask,
+	s Settings,
+	finalPath, ytdlp, ffDir, ckFile, effProxy string,
+	rt JSRuntimeInfo,
+) ([]string, bool) {
+	subCtx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
+	defer cancel()
+
+	subLangs := "zh-Hans,zh-Hant,zh.*,en"
+	if s.SubLangs == "zh" {
+		subLangs = "zh-Hans,zh-Hant,zh.*"
+	} else if s.SubLangs == "all" {
+		subLangs = "all"
+	}
+
+	stem := strings.TrimSuffix(finalPath, filepath.Ext(finalPath))
+	subOut := stem + ".%(ext)s"
+
+	args := []string{
+		"--skip-download",
+		"--ignore-errors",
+		"--no-abort-on-error",
+		"--no-warnings",
+		"--sleep-subtitles", "2",
+		"--write-subs",
+		"--write-auto-subs",
+		"--sub-langs", subLangs,
+		"--convert-subs", "srt",
+		"-o", subOut,
+	}
+	if ffDir != "" {
+		args = append(args, "--ffmpeg-location", ffDir)
+	}
+	if effProxy != "" {
+		args = append(args, "--proxy", effProxy)
+	}
+	if ckFile != "" {
+		args = append(args, "--cookies", ckFile)
+	} else if s.CookieMode == "file" && s.CookieFile != "" {
+		args = append(args, "--cookies", s.CookieFile)
+	} else if s.CookieMode == "browser" && s.CookieBrowser != "" {
+		args = append(args, "--cookies-from-browser", s.CookieBrowser)
+	}
+	if rt.Flag != "" {
+		args = append(args, "--no-js-runtimes", "--js-runtimes", rt.Flag)
+	}
+	for k, v := range t.extraHeaders {
+		if k != "" && v != "" && !strings.EqualFold(k, "cookie") {
+			args = append(args, "--add-header", k+":"+v)
+		}
+	}
+	args = append(args, t.URL)
+
+	cmd := exec.CommandContext(subCtx, ytdlp, args...)
+	cmd.Env = buildToolEnv(ffDir, effProxy)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	_ = cmd.Run()
+
+	var saved []string
+	dir := filepath.Dir(finalPath)
+	basePrefix := filepath.Base(stem) + "."
+	if entries, err := os.ReadDir(dir); err == nil {
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if !strings.HasPrefix(name, basePrefix) {
+				continue
+			}
+			ext := strings.ToLower(filepath.Ext(name))
+			if ext == ".srt" || ext == ".vtt" || ext == ".ass" || ext == ".lrc" {
+				saved = append(saved, filepath.Join(dir, name))
+			}
+		}
+	}
+	combined := strings.ToLower(outBuf.String() + "\n" + errBuf.String())
+	rateLimited := strings.Contains(combined, "429") || strings.Contains(combined, "too many requests")
+	return saved, rateLimited
+}
+
+type ytdlpProgress struct {
+	Downloaded int64
+	Total      int64
+	Speed      float64
+	ETA        float64
+	HasETA     bool
+	Status     string
+	FragIndex  int
+	FragCount  int
+	VCodec     string
+	ACodec     string
+}
+
+func (p ytdlpProgress) StageLabel() string {
+	if p.FragCount > 0 && p.FragIndex > 0 && p.Total <= 0 {
+		return fmt.Sprintf("下载分片 %d/%d", p.FragIndex, p.FragCount)
+	}
+	hasV := p.VCodec != "" && !strings.EqualFold(p.VCodec, "none") && !strings.EqualFold(p.VCodec, "NA")
+	hasA := p.ACodec != "" && !strings.EqualFold(p.ACodec, "none") && !strings.EqualFold(p.ACodec, "NA")
+	if hasV && !hasA {
+		return "下载视频轨"
+	}
+	if hasA && !hasV {
+		return "下载音频轨"
+	}
+	return "下载中"
+}
+
+func parseProgFloat(raw string) (float64, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "NA") || strings.EqualFold(s, "None") {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseProgBytes(raw string) int64 {
+	if v, ok := parseProgFloat(raw); ok && v > 0 {
+		return int64(math.Round(v))
+	}
+	return 0
+}
+
+func parseProgInt(raw string) int {
+	if v, ok := parseProgFloat(raw); ok && v > 0 {
+		return int(math.Round(v))
+	}
+	return 0
+}
+
+func parseYtdlpProgressLine(line string) (ytdlpProgress, bool) {
+	if !strings.HasPrefix(line, "SIFTPROG|") {
+		return ytdlpProgress{}, false
+	}
+	parts := strings.Split(line, "|")
+	if len(parts) < 7 {
+		return ytdlpProgress{}, false
+	}
+	dl := parseProgBytes(parts[1])
+	tot := parseProgBytes(parts[2])
+	if tot <= 0 {
+		tot = parseProgBytes(parts[3])
+	}
+	spd, _ := parseProgFloat(parts[4])
+	etaVal, hasETA := parseProgFloat(parts[5])
+	p := ytdlpProgress{
+		Downloaded: dl,
+		Total:      tot,
+		Speed:      spd,
+		ETA:        etaVal,
+		HasETA:     hasETA,
+		Status:     strings.TrimSpace(parts[6]),
+	}
+	if len(parts) >= 9 {
+		p.FragIndex = parseProgInt(parts[7])
+		p.FragCount = parseProgInt(parts[8])
+	}
+	if len(parts) >= 11 {
+		p.VCodec = strings.TrimSpace(parts[9])
+		p.ACodec = strings.TrimSpace(parts[10])
+	}
+	return p, true
+}
+
+func parseYtdlpPostprocessLine(line string) (string, string, bool) {
+	if !strings.HasPrefix(line, "SIFTPOST|") {
+		return "", "", false
+	}
+	parts := strings.Split(line, "|")
+	if len(parts) < 3 {
+		return "", "", false
+	}
+	return strings.TrimSpace(parts[1]), strings.TrimSpace(parts[2]), true
+}
+
+func postprocessorStageLabel(pp, status string) string {
+	low := strings.ToLower(pp)
+	switch {
+	case strings.Contains(low, "merger"):
+		return "正在合并音视频…"
+	case strings.Contains(low, "extractaudio"):
+		return "正在转码音频…"
+	case strings.Contains(low, "embedthumbnail"):
+		return "正在写入封面…"
+	case strings.Contains(low, "thumbnail"):
+		return "正在处理封面…"
+	case strings.Contains(low, "subtitle"):
+		return "正在处理字幕…"
+	default:
+		if status == "finished" {
+			return "后处理完成…"
+		}
+		return "合并与后处理中…"
+	}
+}
+
+func (m *MediaEngine) failTask(t *MediaTask, msg, raw string) {
+	m.mu.Lock()
+	t.Status = "failed"
+	t.StatusText = statusTextMap["failed"]
+	t.Speed = 0
+	t.ETA = nil
+	t.Error = msg
+	t.Stage = "下载失败"
+	m.mu.Unlock()
+	m.emitTask(t, true)
+	if raw != "" {
+		m.emit("log", map[string]any{"level": "error", "message": Redact(raw)})
+	}
+}
+
+// DownloadCover saves the high-res thumbnail of a parsed video to disk.
+func (m *MediaEngine) DownloadCover(ctx context.Context, videoID, outDir string) (map[string]any, error) {
+	m.mu.RLock()
+	v := m.videos[videoID]
+	m.mu.RUnlock()
+	if v == nil {
+		return nil, errors.New("解析结果已失效")
+	}
+	thumb := v.Thumbnail
+	if thumb == "" {
+		return nil, errors.New("该视频没有可下载的封面")
+	}
+	if strings.HasPrefix(thumb, "http://") {
+		thumb = "https://" + thumb[7:]
+	}
+	s := m.settings.Get()
+	if strings.TrimSpace(outDir) == "" {
+		outDir = s.DownloadDir
+	}
+	pkgDir := filepath.Join(outDir, fsutil.BuildPackageDirName(firstNonEmpty(v.Platform, "媒体"), "封面", v.Title))
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		return nil, err
+	}
+	ext := ".jpg"
+	if u, err := url.Parse(thumb); err == nil {
+		e := strings.ToLower(filepath.Ext(u.Path))
+		if e == ".jpg" || e == ".jpeg" || e == ".png" || e == ".webp" {
+			ext = e
+		}
+	}
+	dest := filepath.Join(pkgDir, fsutil.SanitizeName(v.Title)+"_封面"+ext)
+	client := NewHTTPClient(s.Proxy, 20*time.Second)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, thumb, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", browserUA)
+	if ref := RefererForThumb(thumb, v.WebpageURL); ref != "" {
+		req.Header.Set("Referer", ref)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("下载封面失败 (HTTP %d)", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 20<<20))
+	if err != nil {
+		return nil, err
+	}
+	if err := fsutil.WriteFileAtomic(dest, data); err != nil {
+		return nil, err
+	}
+	return map[string]any{"path": dest, "size": len(data)}, nil
+}
+
+func (m *MediaEngine) GetCollection(colID string) (*ParsedCollection, error) {
+	m.mu.RLock()
+	col := m.collections[colID]
+	m.mu.RUnlock()
+	if col == nil {
+		return nil, errors.New("选集列表已失效，请重新解析")
+	}
+	return col, nil
+}
+
+func (m *MediaEngine) StoreCollection(col *ParsedCollection) *ParsedCollection {
+	if col.CollectionID == "" {
+		col.CollectionID = fmt.Sprintf("col-%d", m.seq.Add(1))
+	}
+	m.mu.Lock()
+	m.collections[col.CollectionID] = col
+	m.mu.Unlock()
+	return col
+}

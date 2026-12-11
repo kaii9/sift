@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Sift · 析流</title>
+    <script>
+      (() => {
+        try {
+          const saved = localStorage.getItem('sift-theme') || 'system';
+          const oled = localStorage.getItem('sift-oled') === '1';
+          const meta = document.querySelector('meta[name="color-scheme"]');
+          let resolved = 'light';
+          if (saved === 'light' || saved === 'dark') {
+            if (meta) meta.setAttribute('content', saved);
+            resolved = saved;
+          } else {
+            resolved = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+          }
+          document.documentElement.dataset.theme = resolved;
+          if (oled) document.documentElement.dataset.oled = 'true';
+          const scale = Number(localStorage.getItem('sift-font-scale') || '100');
+          if (scale >= 85 && scale <= 130) {
+            document.documentElement.style.setProperty('--font-scale', String(scale / 100));
+          }
+          // Preload active sky backdrop immediately before CSS & JS finish parsing
+          const preload = document.createElement('link');
+          preload.rel = 'preload';
+          preload.as = 'image';
+          preload.href = resolved === 'dark' ? '/assets/sky-dark.webp' : '/assets/sky-light.webp';
+          preload.setAttribute('fetchpriority', 'high');
+          document.head.appendChild(preload);
+        } catch {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

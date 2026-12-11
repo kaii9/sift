@@ -1,0 +1,580 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   Sift · 析流 — 晴川蓝（Qingchuan Blue）日夜山岚 + OLED 纯黑设计系统
+   ========================================================================== */
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light dark;
+
+  /* Physics-based spring easing with cubic-bezier fallback */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.22, 1.12, 0.36, 1);
+  --ease-spring: linear(
+    0, 0.011, 0.044 2.2%, 0.175 4.9%, 0.728 13.7%, 0.916 18.4%,
+    1.019 23.2%, 1.057 27.6%, 1.06 31.8%, 1.015 47.4%, 0.996 59.5%,
+    1.001 77.6%, 1
+  );
+
+  /* 晴川蓝 · 日间令牌 (tokens.json light) */
+  --bg-canvas: #F4F8FD;
+  --bg-surface-solid: #FFFFFF;
+  --text-primary: #152F50;
+  --text-secondary: #536B85;
+  --border-subtle: #D6E2EF;
+  --accent: #275DB0;
+  --sky-top: #E4F1FF;
+  --sky-horizon: #EAFAFF;
+  --sky-orb: #FFF9DC;
+  --ridge-1: #B7D6EF;
+  --ridge-2: #85B2DC;
+  --ridge-3: #507FAF;
+  --ridge-4: #2D517D;
+  --on-accent: #FFFFFF;
+  --accent-hover: #204E97;
+  --accent-soft: #DDE7F5;
+  --border-strong: #829BB9;
+  --success: #167451;
+  --warning: #8C570D;
+  --danger: #B63446;
+
+  /* Derived surface & interaction tokens */
+  --bg-surface: var(--bg-surface-solid);
+  --bg-elevated: var(--bg-surface-solid);
+  --text-muted: var(--text-secondary);
+  --border-accent: var(--accent);
+  --bg-subtle: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  --bg-subtle-hover: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  --bg-surface-hover: color-mix(in srgb, var(--text-primary) 4%, var(--bg-surface-solid));
+  --accent-glow: color-mix(in srgb, var(--accent) 18%, transparent);
+  --success-soft: color-mix(in srgb, var(--success) 12%, transparent);
+  --warning-soft: color-mix(in srgb, var(--warning) 12%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 12%, transparent);
+
+  /* Qingchuan sky & elevations */
+  --qc-sky: url("/assets/sky-light.webp");
+  --qc-shadow: 0 12px 36px #152F5012, 0 2px 4px #12252106;
+  --qc-nav-active-bg: rgba(255, 255, 255, 0.86);
+  --qc-nav-active-shadow: 0 1px 3px rgba(21, 47, 80, 0.08), 0 0 0 1px rgba(214, 226, 239, 0.75);
+  --qc-header-fade: linear-gradient(180deg, rgba(228, 241, 255, 0.68) 0%, rgba(228, 241, 255, 0) 100%);
+  --qc-icon-ring: 0 2px 8px rgba(21, 47, 80, 0.16), 0 0 0 1px rgba(21, 47, 80, 0.08);
+  --shadow-card: 0 1px 2px rgba(21, 47, 80, 0.04), 0 8px 24px -10px rgba(21, 47, 80, 0.08);
+  --shadow-float: 0 14px 36px -8px rgba(21, 47, 80, 0.16), 0 2px 6px rgba(21, 47, 80, 0.05);
+  --shadow-dialog: 0 24px 64px -12px rgba(21, 47, 80, 0.24), 0 0 0 1px var(--border-subtle);
+
+  accent-color: var(--accent);
+}
+
+:root[data-theme="light"],
+:root:where(:has(> head > meta[name="color-scheme"][content="light"])) {
+  color-scheme: light;
+}
+
+/* 晴川蓝 · 夜间令牌 (tokens.json dark) */
+:root[data-theme="dark"],
+:root:where(:has(> head > meta[name="color-scheme"][content="dark"])) {
+  color-scheme: dark;
+  --bg-canvas: #0C192B;
+  --bg-surface-solid: #152942;
+  --text-primary: #E3EFFF;
+  --text-secondary: #A5BDD8;
+  --border-subtle: #2B4562;
+  --accent: #88BDFF;
+  --sky-top: #09172E;
+  --sky-horizon: #345F94;
+  --sky-orb: #E3F4FF;
+  --ridge-1: #385E88;
+  --ridge-2: #28496E;
+  --ridge-3: #183757;
+  --ridge-4: #102744;
+  --on-accent: #0C192B;
+  --accent-hover: #A3CEFF;
+  --accent-soft: #213D5E;
+  --border-strong: #6789AE;
+  --success: #76DCB3;
+  --warning: #FFC879;
+  --danger: #FF98A2;
+
+  --bg-surface: var(--bg-surface-solid);
+  --bg-elevated: var(--bg-surface-solid);
+  --text-muted: var(--text-secondary);
+  --border-accent: var(--accent);
+  --bg-subtle: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  --bg-subtle-hover: color-mix(in srgb, var(--text-primary) 9%, transparent);
+  --bg-surface-hover: color-mix(in srgb, var(--text-primary) 5%, var(--bg-surface-solid));
+  --accent-glow: color-mix(in srgb, var(--accent) 22%, transparent);
+  --success-soft: color-mix(in srgb, var(--success) 13%, transparent);
+  --warning-soft: color-mix(in srgb, var(--warning) 13%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 13%, transparent);
+
+  --qc-sky: url("/assets/sky-dark.webp");
+  --qc-shadow: 0 12px 36px #020B1A40;
+  --qc-nav-active-bg: rgba(33, 61, 94, 0.78);
+  --qc-nav-active-shadow: 0 1px 4px rgba(2, 11, 26, 0.36), 0 0 0 1px rgba(136, 189, 255, 0.16);
+  --qc-header-fade: linear-gradient(180deg, rgba(9, 23, 46, 0.56) 0%, rgba(9, 23, 46, 0) 100%);
+  --qc-icon-ring: 0 2px 10px rgba(2, 11, 26, 0.55), 0 0 0 1px rgba(136, 189, 255, 0.26);
+  --shadow-card: 0 1px 0 rgba(227, 239, 255, 0.04) inset, 0 10px 28px -12px rgba(2, 11, 26, 0.55);
+  --shadow-float: 0 18px 46px -10px rgba(2, 11, 26, 0.72), 0 0 0 1px rgba(136, 189, 255, 0.12);
+  --shadow-dialog: 0 28px 80px -12px rgba(2, 11, 26, 0.82), 0 0 0 1px var(--border-subtle);
+
+  accent-color: var(--accent);
+}
+
+/* System dark fallback if JS hasn't stamped data-theme */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not(:has(> head > meta[name="color-scheme"][content="light"])) {
+    color-scheme: dark;
+    --bg-canvas: #0C192B;
+    --bg-surface-solid: #152942;
+    --text-primary: #E3EFFF;
+    --text-secondary: #A5BDD8;
+    --border-subtle: #2B4562;
+    --accent: #88BDFF;
+    --on-accent: #0C192B;
+    --accent-hover: #A3CEFF;
+    --accent-soft: #213D5E;
+    --border-strong: #6789AE;
+    --success: #76DCB3;
+    --warning: #FFC879;
+    --danger: #FF98A2;
+    --qc-sky: url("/assets/sky-dark.webp");
+    --qc-shadow: 0 12px 36px #020B1A40;
+  }
+}
+
+/* Pure OLED True Black override — placed AFTER dark rules with highest specificity */
+html:root[data-theme="dark"][data-oled="true"] {
+  --bg-canvas: #000000;
+  --bg-surface-solid: #0B121D;
+  --bg-surface: #0B121D;
+  --bg-elevated: #0E1726;
+  --bg-surface-hover: #132033;
+  --border-subtle: #1D3148;
+  --border-strong: #4A6A8E;
+  --accent-soft: #172B45;
+  --qc-nav-active-bg: rgba(23, 43, 69, 0.85);
+  --qc-header-fade: linear-gradient(180deg, rgba(0, 0, 0, 0.52) 0%, rgba(0, 0, 0, 0) 100%);
+  --qc-shadow: 0 14px 40px rgba(0, 0, 0, 0.72);
+}
+
+/* ==========================================================================
+   Base Reset & Responsive Typography Scale (85% – 130%)
+   ========================================================================== */
+
+* {
+  box-sizing: border-box;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+html {
+  font-size: calc(16px * var(--font-scale, 1));
+}
+
+html, body, #root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Microsoft YaHei UI", "Segoe UI", sans-serif;
+  line-height: 1.5;
+  user-select: none;
+  transition: background-color 160ms ease, color 160ms ease;
+}
+
+body {
+  font-size: 0.875rem;
+}
+
+input, textarea, select, code, pre, .selectable {
+  user-select: text;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+:where(button, a, input, textarea, select, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* ==========================================================================
+   Qingchuan Mountain Landscape & Home Column Primitives
+   ========================================================================== */
+
+.qc-sky {
+  position: absolute;
+  inset: 0 0 auto;
+  height: 321px;
+  pointer-events: none;
+  z-index: 0;
+  background: var(--qc-sky) center top / 100% 100% no-repeat;
+  -webkit-mask-image: linear-gradient(black 80%, transparent);
+  mask-image: linear-gradient(black 80%, transparent);
+}
+
+@media (min-width: 1100px) {
+  .qc-sky {
+    background-size: 100% auto;
+    background-position: center 21%;
+  }
+}
+
+.qc-column {
+  width: min(88%, 880px);
+  margin-inline: auto;
+}
+
+.qc-title {
+  margin: 37px 0 24px;
+  text-align: center;
+  color: var(--text-primary);
+  font: 600 2rem / 1.4 "Songti SC", "STSong", "Noto Serif SC", "SimSun", serif;
+  letter-spacing: 1px;
+  transition: color 160ms ease, margin 160ms ease;
+}
+
+@media (max-height: 600px) {
+  .qc-title {
+    margin: 18px 0 16px;
+  }
+}
+
+.qc-compose {
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--border-subtle);
+  border-radius: 18px;
+  padding: 16px;
+  box-shadow: var(--qc-shadow);
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.qc-compose:focus-within {
+  border-color: var(--accent);
+}
+
+.qc-compose textarea {
+  display: block;
+  width: 100%;
+  height: 70px;
+  min-height: 70px;
+  max-height: 180px;
+  padding: 2px 6px 2px 4px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 0.9375rem;
+  line-height: 1.48;
+  resize: none;
+  outline: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
+}
+
+.qc-compose textarea:focus,
+.qc-compose textarea:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+
+.qc-compose-mini {
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  padding: 10px;
+  box-shadow: var(--shadow-card);
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.qc-compose-mini:focus-within {
+  border-color: var(--accent);
+}
+
+.qc-compose-mini textarea,
+.qc-compose-mini textarea:focus,
+.qc-compose-mini textarea:focus-visible {
+  border: 0;
+  outline: none;
+  box-shadow: none;
+}
+
+.qc-compose textarea::placeholder {
+  color: var(--text-secondary);
+  opacity: 0.88;
+}
+
+.qc-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 20px;
+  padding: 6px 12px;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--text-primary);
+  background: transparent;
+  white-space: nowrap;
+  transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease;
+}
+
+.qc-option:hover {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+}
+
+.qc-option[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.qc-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 86px;
+  height: 41px;
+  padding: 0 17px;
+  border-radius: 8px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--on-accent);
+  background: var(--accent);
+  white-space: nowrap;
+  transition: background-color 160ms ease, color 160ms ease, opacity 160ms ease, transform 140ms ease;
+}
+
+.qc-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.qc-primary:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+/* Recent task row hover & highlight */
+.qc-recent-item {
+  width: 100%;
+  min-height: 72px;
+  padding: 13px 6px;
+  margin-inline: -6px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  text-align: left;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.qc-recent-item:hover {
+  background: var(--bg-subtle);
+}
+
+/* ==========================================================================
+   Surfaces, Cards & Progress Motion
+   ========================================================================== */
+
+@keyframes progressSheen {
+  0% { transform: translateX(-120%); }
+  100% { transform: translateX(320%); }
+}
+
+@keyframes progressIndeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(320%); }
+}
+
+.sift-progress-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.sift-progress-sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.45), transparent);
+  animation: progressSheen 1.6s var(--ease-out-expo) infinite;
+}
+
+.sift-progress-indeterminate {
+  width: 36%;
+  height: 100%;
+  border-radius: 999px;
+  animation: progressIndeterminate 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.sift-glass {
+  background: var(--bg-surface-solid);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.sift-popover {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-float);
+}
+
+.sift-highlight-ring {
+  border-color: var(--accent) !important;
+  box-shadow: 0 0 0 2px var(--accent-soft), var(--shadow-card) !important;
+}
+
+/* Top-layer floating full-title tooltip near mouse pointer */
+.sift-title-popover {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 9999;
+  width: max-content;
+  max-width: min(440px, calc(100vw - 24px));
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-float);
+  font-size: 0.8125rem;
+  font-weight: 500;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  opacity: 0;
+  transform: translateY(3px) scale(0.985);
+  transition: opacity 130ms ease, transform 140ms var(--ease-out-expo);
+}
+
+.sift-title-popover.is-ready {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+/* ==========================================================================
+   Native <dialog> Modal Styling (Modern Web Guidance)
+   ========================================================================== */
+
+dialog.sift-dialog {
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 18px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-dialog);
+  max-height: min(86vh, 720px);
+  max-width: min(92vw, 820px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+
+  opacity: 0;
+  transform: translateY(10px) scale(0.975);
+  transition:
+    opacity 180ms var(--ease-out-expo),
+    transform 240ms var(--ease-spring),
+    overlay 200ms allow-discrete,
+    display 200ms allow-discrete;
+}
+
+dialog.sift-dialog[open] {
+  opacity: 1;
+  transform: translateY(0) scale(1);
+}
+
+@starting-style {
+  dialog.sift-dialog[open] {
+    opacity: 0;
+    transform: translateY(10px) scale(0.975);
+  }
+}
+
+dialog.sift-dialog::backdrop {
+  background: rgba(9, 23, 46, 0.48);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  opacity: 0;
+  transition:
+    opacity 180ms ease,
+    overlay 200ms allow-discrete,
+    display 200ms allow-discrete;
+}
+
+dialog.sift-dialog[open]::backdrop {
+  opacity: 1;
+}
+
+@starting-style {
+  dialog.sift-dialog[open]::backdrop {
+    opacity: 0;
+  }
+}
+
+/* ==========================================================================
+   Minimalist Scrollbars (No scrollbar-color transition per WebKit bug)
+   ========================================================================== */
+
+.sift-scroll {
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+@supports not (scrollbar-color: auto) {
+  .sift-scroll {
+    scrollbar-width: auto;
+  }
+  .sift-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  .sift-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .sift-scroll::-webkit-scrollbar-thumb {
+    background: var(--border-strong);
+    border-radius: 999px;
+  }
+  .sift-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--text-secondary);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html,
+  body,
+  #root,
+  .qc-sky,
+  .qc-title,
+  .qc-compose,
+  .qc-option,
+  .qc-primary,
+  .qc-recent-item,
+  .sift-glass,
+  .qc-column *,
+  dialog.sift-dialog,
+  dialog.sift-dialog::backdrop,
+  .sift-title-popover {
+    transition: none !important;
+    animation: none !important;
+  }
+  .sift-progress-sheen::after,
+  .sift-progress-indeterminate {
+    animation: none !important;
+  }
+  dialog.sift-dialog {
+    transform: none !important;
+  }
+}

@@ -1,0 +1,63 @@
+# 自动检查：每次推送到 main、每个 Pull Request 都跑一遍（Windows + macOS 双平台）
+name: 检查
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: 统一后端引擎（Go 1.25 · ${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: pan
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - name: 格式检查
+        shell: bash
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: go vet
+        run: go vet -tags nowebtorrent,purego_utp ./...
+      - name: go test (-race)
+        run: go test -race -tags nowebtorrent,purego_utp ./...
+      - name: 编译 sift-engine 静态二进制
+        shell: bash
+        run: CGO_ENABLED=0 go build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin/sift-engine ./cmd/sift-engine
+
+  desktop:
+    name: Tauri 2 + React/TS 桌面端（${{ matrix.os }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 安装前端依赖与 TypeScript/Vite 构建检查
+        working-directory: desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Rust Tauri 宿主检查
+        working-directory: desktop/src-tauri
+        run: cargo check
