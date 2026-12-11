@@ -90,6 +90,9 @@ func main() {
 	gdriveSvc := sift.NewGDriveService(dataDir, secrets, settingsStore, emitFn)
 	commentSvc := sift.NewCommentService(settingsStore, biliSvc, emitFn)
 	mediaEng := sift.NewMediaEngine(dataDir, settingsStore, secrets, hist, thumbs, biliSvc, browserSvc, gdriveSvc, emitFn)
+	if err := mediaEng.LoadSavedTasks(); err != nil {
+		fatal("读取媒体下载队列失败：" + err.Error())
+	}
 
 	bridge := newBridge(out)
 	panCore, err := core.New(core.Options{
@@ -99,8 +102,15 @@ func main() {
 		Events:      bridge,
 		Protector:   prot,
 		AppVersion:  *appVerFlag,
+		Archive: func(task queue.TaskView) error {
+			if err := hist.RecordPanCompletion(task); err != nil {
+				return err
+			}
+			bridge.HistoryChanged()
+			return nil
+		},
 		RemoveOutput: func(task queue.TaskView, refs []fsutil.DownloadReference) ([]string, error) {
-			stored, err := hist.DownloadReferences(0, panHistoryKey(task))
+			stored, err := hist.DownloadReferences(0, sift.PanHistoryKey(task))
 			if err != nil {
 				return nil, err
 			}
@@ -109,7 +119,7 @@ func main() {
 			deleted, err := fsutil.RemoveOwnedFiles(task.FilePath, task.PackageDir, settingsStore.Get().DownloadDir, task.OwnedFiles, refs, sift.TrashFile)
 			if err != nil && len(deleted) > 0 {
 				remaining := fsutil.RemainingOwnedFiles(task.FilePath, task.OwnedFiles, deleted)
-				err = errors.Join(err, hist.UpdateOwnedFilesForKey(panHistoryKey(task), remaining))
+				err = errors.Join(err, hist.UpdateOwnedFilesForKey(sift.PanHistoryKey(task), remaining))
 			}
 			return deleted, err
 		},
@@ -156,6 +166,8 @@ func main() {
 		"downloadDir": curSettings.DownloadDir,
 		"settings":    panCore.Queue.Settings(),
 	}})
+
+	mediaEng.StartSavedTasks()
 
 	in := bufio.NewReaderSize(os.Stdin, 2<<20)
 	for {
@@ -566,7 +578,7 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return map[string]any{"ok": err == nil, "deletedFile": deletedFile}, err
 
 	case "taskClearDone":
-		return s.media.ClearDoneTasks(), nil
+		return s.media.ClearDoneTasks()
 
 	case "taskRetryFailed":
 		return s.media.RetryFailedTasks(), nil
@@ -725,7 +737,7 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 				deletedFile = len(deleted) > 0
 				if err != nil {
 					if deletedFile {
-						s.media.RecordRemovedHistoryOutputs(id, deleted)
+						err = errors.Join(err, s.media.RecordRemovedHistoryOutputs(id, deleted))
 						if panID != "" {
 							s.pan.Queue.RecordRemovedOutputs(panID, deleted)
 						}
@@ -738,7 +750,9 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 			return nil, err
 		}
 		if !isParse {
-			s.media.ForgetCompletedHistory(id)
+			if err := s.media.ForgetCompletedHistory(id); err != nil {
+				return nil, err
+			}
 			if panID != "" {
 				if task, err := s.pan.Queue.Get(panID); err == nil && task.Status == queue.StatusCompleted {
 					if err := s.pan.Queue.Remove(panID, false); err != nil {
@@ -787,35 +801,6 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		_ = json.Unmarshal(raw, &p)
 		s.hist.Move(p.IDs, p.SectionID, p.IsParse)
 		return true, nil
-
-	case "recordPanHistory":
-		s.removeMu.Lock()
-		defer s.removeMu.Unlock()
-		var files struct {
-			OwnedFiles []string `json:"ownedFiles"`
-		}
-		if err := json.Unmarshal(raw, &files); err != nil {
-			return nil, err
-		}
-		m := decodeMap(raw)
-		vkey := strField(m, "vkey")
-		if id := panTaskID(vkey); id != "" {
-			task, err := s.pan.Queue.Get(id)
-			if err != nil || task.Status != queue.StatusCompleted {
-				return nil, errors.New("下载任务已移除或尚未完成")
-			}
-			files.OwnedFiles = task.OwnedFiles
-		}
-		if vkey == "" {
-			vkey = fmt.Sprintf("pan:%s:%s", strField(m, "platform"), strField(m, "title"))
-		}
-		id, err := s.hist.AddRecordWithPackage(
-			vkey, strField(m, "title"), strField(m, "platform"), strField(m, "uploader"),
-			strField(m, "url"), strField(m, "quality"), strField(m, "filepath"), strField(m, "packageDir"),
-			int64Field(m, "size"), strField(m, "kind"), int(int64Field(m, "count")),
-			strField(m, "thumb"), strField(m, "contentType"), files.OwnedFiles...,
-		)
-		return map[string]any{"id": id}, err
 
 	case "recordPanParse":
 		m := decodeMap(raw)
@@ -1026,7 +1011,7 @@ func (s *server) dispatchPan(ctx context.Context, method string, raw json.RawMes
 			}
 			deleted = deleted || removed
 			if removeHistory && task.ID != "" {
-				return s.hist.DeleteDownloadKey(panHistoryKey(task))
+				return s.hist.DeleteDownloadKey(sift.PanHistoryKey(task))
 			}
 			return nil
 		})
@@ -1117,10 +1102,6 @@ func (s *server) dispatchPan(ctx context.Context, method string, raw json.RawMes
 	return nil, fmt.Errorf("未知的方法：%s", method)
 }
 
-func panHistoryKey(task queue.TaskView) string {
-	return "pan:" + task.Provider + ":" + task.ID
-}
-
 func panTaskID(key string) string {
 	parts := strings.SplitN(key, ":", 3)
 	if len(parts) == 3 && parts[0] == "pan" {
@@ -1147,20 +1128,21 @@ type tasksChanged struct {
 }
 
 type bridge struct {
-	out      *writer
-	mu       sync.Mutex
-	index    map[string]int
-	updated  []queue.TaskView
-	removed  []string
-	gone     map[string]bool
-	progress *queue.Progress
-	addProg  *core.AddProgress
-	listProg map[string]core.ListProgress
-	scanProg map[string]telegram.ScanProgress
-	captcha  bool
-	wake     chan struct{}
-	quit     chan struct{}
-	done     chan struct{}
+	out            *writer
+	mu             sync.Mutex
+	index          map[string]int
+	updated        []queue.TaskView
+	removed        []string
+	gone           map[string]bool
+	progress       *queue.Progress
+	addProg        *core.AddProgress
+	listProg       map[string]core.ListProgress
+	scanProg       map[string]telegram.ScanProgress
+	captcha        bool
+	historyChanged bool
+	wake           chan struct{}
+	quit           chan struct{}
+	done           chan struct{}
 }
 
 func newBridge(out *writer) *bridge {
@@ -1202,6 +1184,8 @@ func (b *bridge) flush() {
 	b.mu.Lock()
 	changed := tasksChanged{Updated: b.updated, Removed: b.removed}
 	progress, addProg, listProg, scanProg, captcha := b.progress, b.addProg, b.listProg, b.scanProg, b.captcha
+	historyChanged := b.historyChanged
+	b.historyChanged = false
 	b.index, b.gone = map[string]int{}, map[string]bool{}
 	b.updated, b.removed, b.progress, b.addProg, b.listProg, b.scanProg, b.captcha = nil, nil, nil, nil, nil, nil, false
 	b.mu.Unlock()
@@ -1230,6 +1214,16 @@ func (b *bridge) flush() {
 	if captcha {
 		b.out.send(event{Event: "captcha"})
 	}
+	if historyChanged {
+		b.out.send(event{Event: "historyChanged"})
+	}
+}
+
+func (b *bridge) HistoryChanged() {
+	b.mu.Lock()
+	b.historyChanged = true
+	b.mu.Unlock()
+	b.signal()
 }
 
 func (b *bridge) TaskUpdated(v queue.TaskView) {

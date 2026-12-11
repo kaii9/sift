@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -329,23 +330,7 @@ func RenderPostMarkdown(post PostMeta, images []exportedImage, screenshotRel, bg
 
 // ---------------------------------------------------------------- MediaEngine Gallery & Native Stream Runners
 
-func (m *MediaEngine) runGalleryTask(t *MediaTask) {
-	m.mu.Lock()
-	if t.stopReason == "pause" || t.stopReason == "cancel" {
-		m.mu.Unlock()
-		return
-	}
-	ctx, cancel := context.WithCancel(m.baseCtx)
-	t.cancelFn = cancel
-	m.mu.Unlock()
-	defer cancel()
-
-	if !m.limiter.Acquire(ctx) {
-		return
-	}
-	defer m.limiter.Release()
-
-	s := m.settings.Get()
+func (m *MediaEngine) runGalleryTask(ctx context.Context, t *MediaTask, s Settings) {
 	m.mu.Lock()
 	if t.stopReason == "pause" || t.stopReason == "cancel" {
 		m.mu.Unlock()
@@ -354,6 +339,7 @@ func (m *MediaEngine) runGalleryTask(t *MediaTask) {
 	t.Status = "running"
 	t.StatusText = statusTextMap["running"]
 	t.Stage = "准备保存图文资源…"
+	t.Rev++
 	m.mu.Unlock()
 	m.emitTask(t, true)
 
@@ -575,23 +561,7 @@ func (m *MediaEngine) runGalleryTask(t *MediaTask) {
 	m.finishMediaTask(t, finalPath, finalSize, "gallery", len(validExported), s)
 }
 
-func (m *MediaEngine) runDirectStreamTask(t *MediaTask, st DirectStream) {
-	m.mu.Lock()
-	if t.stopReason == "pause" || t.stopReason == "cancel" {
-		m.mu.Unlock()
-		return
-	}
-	ctx, cancel := context.WithCancel(m.baseCtx)
-	t.cancelFn = cancel
-	m.mu.Unlock()
-	defer cancel()
-
-	if !m.limiter.Acquire(ctx) {
-		return
-	}
-	defer m.limiter.Release()
-
-	s := m.settings.Get()
+func (m *MediaEngine) runDirectStreamTask(ctx context.Context, t *MediaTask, st DirectStream, s Settings) {
 	m.mu.Lock()
 	if t.stopReason == "pause" || t.stopReason == "cancel" {
 		m.mu.Unlock()
@@ -600,6 +570,7 @@ func (m *MediaEngine) runDirectStreamTask(t *MediaTask, st DirectStream) {
 	t.Status = "running"
 	t.StatusText = statusTextMap["running"]
 	t.Stage = "正在连接媒体流…"
+	t.Rev++
 	m.mu.Unlock()
 	m.emitTask(t, true)
 
@@ -610,6 +581,10 @@ func (m *MediaEngine) runDirectStreamTask(t *MediaTask, st DirectStream) {
 	}
 	dest := filepath.Join(t.PackageDir, baseName+"."+ext)
 	partial := dest + ".part"
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		m.failTask(t, "目标文件已存在或无法访问，续传文件已保留", "")
+		return
+	}
 
 	cookies := LoadAllCookies(m.secrets, m.dataDir, t.extraCookies)
 	client := NewHTTPClient(s.Proxy, 0) // streaming download: bounded by context cancel
@@ -632,6 +607,26 @@ func (m *MediaEngine) runDirectStreamTask(t *MediaTask, st DirectStream) {
 		m.failTask(t, "下载失败："+dlErr.Error(), dlErr.Error())
 		return
 	}
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		m.failTask(t, "目标文件已存在或无法访问，续传文件已保留", "")
+		return
+	}
+	info, err := os.Lstat(partial)
+	if err != nil || !info.Mode().IsRegular() {
+		m.failTask(t, "无法读取已下载的媒体内容", "")
+		return
+	}
+	m.mu.Lock()
+	t.nativeOutput = &nativeMediaOutput{Path: dest, Size: info.Size(), ModTime: info.ModTime()}
+	err = m.saveTasksLocked()
+	m.mu.Unlock()
+	if err != nil {
+		m.failTask(t, err.Error(), "")
+		return
+	}
+	if m.checkTaskStopped(t) {
+		return
+	}
 	if err := os.Rename(partial, dest); err != nil {
 		m.failTask(t, "保存文件失败："+err.Error(), err.Error())
 		return
@@ -649,21 +644,22 @@ func (m *MediaEngine) runDirectStreamTask(t *MediaTask, st DirectStream) {
 		}
 	}
 
-	var fsize int64
-	if info, err := os.Stat(dest); err == nil {
-		fsize = info.Size()
-	}
 	ctype := "video"
 	if st.Kind == "audio" {
 		ctype = "audio"
 	}
-	m.finishMediaTask(t, dest, fsize, ctype, 0, s)
+	m.finishMediaTask(t, dest, info.Size(), ctype, 0, s)
 }
 
 func (m *MediaEngine) streamToFile(ctx context.Context, client *http.Client, rawURL, partialPath string, headers map[string]string, cookies []NetscapeCookie, t *MediaTask) error {
 	var offset int64
-	if st, err := os.Stat(partialPath); err == nil && st.Size() > 0 {
+	if st, err := os.Lstat(partialPath); err == nil {
+		if !st.Mode().IsRegular() {
+			return errors.New("断点续传文件类型不受支持")
+		}
 		offset = st.Size()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -691,19 +687,36 @@ func (m *MediaEngine) streamToFile(ctx context.Context, client *http.Client, raw
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && offset > 0 {
-		// Already fully downloaded
-		return nil
+		// A 416 also occurs if the remote file shrank. Only an exact size
+		// match means the partial file already contains the entire response.
+		if resp.Header.Get("Content-Range") == fmt.Sprintf("bytes */%d", offset) {
+			return nil
+		}
+		return errors.New("远端文件大小已变化，无法安全续传")
 	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	flag := os.O_CREATE | os.O_WRONLY | os.O_TRUNC
 	var total int64
-	if resp.StatusCode == http.StatusPartialContent && offset > 0 {
-		flag = os.O_CREATE | os.O_WRONLY | os.O_APPEND
-		if resp.ContentLength > 0 {
-			total = offset + resp.ContentLength
+	if resp.StatusCode == http.StatusPartialContent {
+		var start, end int64
+		var remoteSize string
+		n, _ := fmt.Sscanf(resp.Header.Get("Content-Range"), "bytes %d-%d/%s", &start, &end, &remoteSize)
+		if n != 3 || start != offset || end < start {
+			return errors.New("服务器返回的下载范围与断点不一致")
 		}
+		if resp.ContentLength >= 0 && resp.ContentLength != end-start+1 {
+			return errors.New("服务器返回的下载范围与内容长度不一致")
+		}
+		if remoteSize != "*" {
+			size, err := strconv.ParseInt(remoteSize, 10, 64)
+			if err != nil || size != end+1 {
+				return errors.New("服务器未返回剩余的完整媒体内容")
+			}
+		}
+		flag = os.O_CREATE | os.O_WRONLY | os.O_APPEND
+		total = end + 1
 	} else {
 		offset = 0
 		if resp.ContentLength > 0 {
@@ -724,6 +737,9 @@ func (m *MediaEngine) streamToFile(ctx context.Context, client *http.Client, raw
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			if total > 0 && int64(n) > total-done {
+				return errors.New("服务器返回的媒体内容超出预期长度")
+			}
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				return werr
 			}
@@ -757,38 +773,32 @@ func (m *MediaEngine) streamToFile(ctx context.Context, client *http.Client, raw
 			return rerr
 		}
 	}
-	return nil
+	if total > 0 && done != total {
+		return io.ErrUnexpectedEOF
+	}
+	return f.Close()
 }
 
 func (m *MediaEngine) checkTaskStopped(t *MediaTask) bool {
 	m.mu.Lock()
-	reason := t.stopReason
+	var status string
+	switch {
+	case t.stopReason == "pause":
+		status = "paused"
+	case t.stopReason == "cancel":
+		status = "canceled"
+	case m.baseCtx.Err() != nil:
+		status = "queued"
+	}
+	if status == "" {
+		m.mu.Unlock()
+		return false
+	}
+	setStoppedState(t, status)
+	t.Rev++
 	m.mu.Unlock()
-	if reason == "pause" {
-		m.mu.Lock()
-		t.Status = "paused"
-		t.StatusText = statusTextMap["paused"]
-		t.Speed = 0
-		t.ETA = nil
-		t.Stage = "已暂停"
-		t.Rev++
-		m.mu.Unlock()
-		m.emitTask(t, true)
-		return true
-	}
-	if reason == "cancel" {
-		m.mu.Lock()
-		t.Status = "canceled"
-		t.StatusText = statusTextMap["canceled"]
-		t.Speed = 0
-		t.ETA = nil
-		t.Stage = "已取消"
-		t.Rev++
-		m.mu.Unlock()
-		m.emitTask(t, true)
-		return true
-	}
-	return false
+	m.emitTask(t, true)
+	return true
 }
 
 func (m *MediaEngine) finishMediaTask(t *MediaTask, finalPath string, fsize int64, ctype string, count int, s Settings) {
@@ -805,11 +815,11 @@ func (m *MediaEngine) finishMediaTask(t *MediaTask, finalPath string, fsize int6
 		t.Total = fsize
 		t.Downloaded = fsize
 	}
-	cp := snapshotTaskLocked(t)
 	t.Rev++
+	cp := snapshotTaskLocked(t)
 	m.mu.Unlock()
 
-	recID, _ := m.hist.AddRecordWithPackage(
+	recID, archiveErr := m.hist.AddRecordWithPackage(
 		cp.vkey, cp.Title, cp.Platform, cp.Uploader, cp.URL, cp.Quality, cp.Filepath, cp.PackageDir,
 		cp.Total, "video", count, cp.Thumbnail, ctype, mediaOwnedFiles(cp)...,
 	)
@@ -819,6 +829,9 @@ func (m *MediaEngine) finishMediaTask(t *MediaTask, finalPath string, fsize int6
 		cp.HistoryID = recID
 		t.Rev++
 		m.mu.Unlock()
+	}
+	if archiveErr != nil {
+		m.emit("log", map[string]any{"level": "error", "message": "保存媒体历史失败：" + archiveErr.Error()})
 	}
 
 	m.emitTask(t, true)

@@ -45,6 +45,7 @@ type removeRequest struct {
 
 // Options 是创建 Manager 的参数。
 type Options struct {
+	Archive        func(TaskView) error
 	CaptchaHandler engine.CaptchaHandler
 	RemoveOutput   func(TaskView, []fsutil.DownloadReference) ([]string, error)
 	DataDir        string          // 保存任务列表和设置的目录
@@ -54,13 +55,15 @@ type Options struct {
 
 // Manager 管理所有下载任务。所有方法都可以并发调用。
 type Manager struct {
-	captchaHandler engine.CaptchaHandler
-	removeOutput   func(TaskView, []fsutil.DownloadReference) ([]string, error)
-	dataDir        string
-	defaults       config.Settings
-	events         EventSink
-	client         *http.Client
-	limiter        *engine.RateLimiter
+	archive         func(TaskView) error
+	pendingArchives map[string]TaskView // protected by mu
+	captchaHandler  engine.CaptchaHandler
+	removeOutput    func(TaskView, []fsutil.DownloadReference) ([]string, error)
+	dataDir         string
+	defaults        config.Settings
+	events          EventSink
+	client          *http.Client
+	limiter         *engine.RateLimiter
 
 	mu             sync.Mutex
 	settings       config.Settings
@@ -109,21 +112,23 @@ func New(opts Options) (*Manager, error) {
 	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		captchaHandler: opts.CaptchaHandler,
-		removeOutput:   opts.RemoveOutput,
-		dataDir:        opts.DataDir,
-		defaults:       opts.Defaults,
-		events:         opts.Events,
-		resolvers:      map[string]Resolver{},
-		tasks:          map[string]*Task{},
-		jobs:           map[string]*job{},
-		timers:         map[string]*time.Timer{},
-		bgCtx:          bgCtx,
-		bgCancel:       bgCancel,
-		saveCh:         make(chan struct{}, 1),
-		saverDone:      make(chan struct{}),
-		stopTick:       make(chan struct{}),
-		tickDone:       make(chan struct{}),
+		archive:         opts.Archive,
+		pendingArchives: make(map[string]TaskView),
+		captchaHandler:  opts.CaptchaHandler,
+		removeOutput:    opts.RemoveOutput,
+		dataDir:         opts.DataDir,
+		defaults:        opts.Defaults,
+		events:          opts.Events,
+		resolvers:       map[string]Resolver{},
+		tasks:           map[string]*Task{},
+		jobs:            map[string]*job{},
+		timers:          map[string]*time.Timer{},
+		bgCtx:           bgCtx,
+		bgCancel:        bgCancel,
+		saveCh:          make(chan struct{}, 1),
+		saverDone:       make(chan struct{}),
+		stopTick:        make(chan struct{}),
+		tickDone:        make(chan struct{}),
 	}
 	if m.events == nil {
 		m.events = nopSink{}
@@ -146,19 +151,25 @@ func New(opts Options) (*Manager, error) {
 	m.limiter = engine.NewRateLimiter(s.SpeedLimitKB * 1024)
 
 	var saved struct {
-		Tasks    []*Task   `json:"tasks"`
-		Cleanups []Cleanup `json:"cleanups"`
+		Tasks           []*Task             `json:"tasks"`
+		Cleanups        []Cleanup           `json:"cleanups"`
+		PendingArchives map[string]TaskView `json:"pendingArchives"`
 	}
 	if err := fsutil.ReadJSON(m.tasksPath(), &saved); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("任务列表文件损坏，已备份并重新开始：%v", err)
 		_ = os.Rename(m.tasksPath(), m.tasksPath()+".broken")
 	}
 	m.cleanups = saved.Cleanups
+	if saved.PendingArchives != nil {
+		m.pendingArchives = saved.PendingArchives
+	}
 	for _, t := range saved.Tasks {
 		if t == nil || t.ID == "" {
 			continue
 		}
 		switch {
+		case t.Status == StatusRunning && m.pendingArchives[t.ID].Status == StatusCompleted:
+			markCompleted(t)
 		case t.Status == StatusRunning:
 			t.Status = StatusQueued // 上次退出时正在下载：继续下载
 		case t.Status == StatusFailed && t.RetryAt != 0:
@@ -191,6 +202,12 @@ func (m *Manager) Start() {
 	m.started = true
 	go m.saver()
 	go m.tickLoop()
+	for id := range m.pendingArchives {
+		if task := m.tasks[id]; task != nil && task.Status == StatusCompleted {
+			m.finishInBackgroundLocked(task)
+		}
+	}
+	m.retryArchivesLocked()
 	m.scheduleLocked()
 	// 启动时：重试上次没做完的善后，并让各平台清理没有任务引用的残留临时文件
 	m.retryCleanupsLocked()
@@ -722,6 +739,8 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 			}
 		}
 	}
+	t.FinishedAt = time.Now().UnixMilli()
+	m.checkpointCompletionLocked(t)
 	m.mu.Unlock()
 	// 善后（例如删除临时转存到网盘里的文件）。失败不影响下载结果，记下来稍后重试。
 	if f, ok := res.(Finisher); ok {
@@ -899,12 +918,8 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 	}
 	switch {
 	case err == nil:
-		t.Status = StatusCompleted
-		t.FinishedAt = time.Now().UnixMilli()
-		t.Error = ""
-		t.AutoRetries = 0
-		t.Downloaded = t.Size
-		t.State = engine.State{Size: t.Size, Started: true}
+		markCompleted(t)
+		m.retryArchivesLocked()
 	case j.removal != nil || errors.Is(cause, errPause):
 		t.Status = StatusPaused
 	case errors.Is(cause, errShutdown):
@@ -923,6 +938,17 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 	m.saveLocked()
 	m.events.TaskUpdated(m.viewLocked(t))
 	m.scheduleLocked()
+}
+
+func markCompleted(t *Task) {
+	t.Status = StatusCompleted
+	if t.FinishedAt == 0 {
+		t.FinishedAt = time.Now().UnixMilli()
+	}
+	t.Error = ""
+	t.AutoRetries = 0
+	t.Downloaded = t.Size
+	t.State = engine.State{Size: t.Size, Started: true}
 }
 
 // retryDelay：第 1 次 5 秒，之后每次乘 3，最多 10 分钟。
@@ -975,6 +1001,10 @@ func (m *Manager) removeLocked(t *Task, completed, deleteFile bool) (bool, error
 		if err != nil {
 			if deleted {
 				t.OwnedFiles = fsutil.RemainingOwnedFiles(t.FilePath, t.OwnedFiles, paths)
+				if pending, ok := m.pendingArchives[t.ID]; ok {
+					pending.OwnedFiles = slices.Clone(t.OwnedFiles)
+					m.pendingArchives[t.ID] = pending
+				}
 				m.saveLocked()
 			}
 			return deleted, err
@@ -986,6 +1016,7 @@ func (m *Manager) removeLocked(t *Task, completed, deleteFile bool) (bool, error
 		removePath(t.FilePath + partialExt)
 	}
 	delete(m.tasks, t.ID)
+	delete(m.pendingArchives, t.ID)
 	if i := slices.Index(m.order, t.ID); i >= 0 {
 		m.order = slices.Delete(m.order, i, i+1)
 	}
@@ -1097,7 +1128,12 @@ func (m *Manager) tickLoop() {
 		case <-tk.C:
 			n++
 			m.tick(n%10 == 0) // 每 5 秒保存一次进度
-			if n%1200 == 0 {  // 每 10 分钟重试一次失败的善后
+			if n%10 == 0 {
+				m.mu.Lock()
+				m.retryArchivesLocked()
+				m.mu.Unlock()
+			}
+			if n%1200 == 0 { // 每 10 分钟重试一次失败的善后
 				m.mu.Lock()
 				m.retryCleanupsLocked()
 				m.mu.Unlock()
@@ -1175,9 +1211,10 @@ func (m *Manager) marshalLocked() []byte {
 		list = append(list, m.tasks[id])
 	}
 	data, err := json.Marshal(struct {
-		Tasks    []*Task   `json:"tasks"`
-		Cleanups []Cleanup `json:"cleanups,omitempty"`
-	}{list, m.cleanups})
+		Tasks           []*Task             `json:"tasks"`
+		Cleanups        []Cleanup           `json:"cleanups,omitempty"`
+		PendingArchives map[string]TaskView `json:"pendingArchives,omitempty"`
+	}{list, m.cleanups, m.pendingArchives})
 	if err != nil {
 		log.Printf("序列化任务列表失败：%v", err)
 		return nil
