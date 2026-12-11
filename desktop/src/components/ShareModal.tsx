@@ -68,7 +68,8 @@ export type ShareModalPayload = PanOpenData | TgOpenData;
 interface ShareModalProps {
   data: ShareModalPayload | null;
   defaultDownloadDir: string;
-  onClose: () => void;
+  batch?: boolean;
+  onClose: (action: 'skip' | 'pause' | 'done') => void;
   onAdded: (count: number) => void;
   onError: (msg: string) => void;
   onOpenAccounts: () => void;
@@ -84,6 +85,7 @@ const TG_KINDS = [
 export const ShareModal: React.FC<ShareModalProps> = ({
   data,
   defaultDownloadDir,
+  batch,
   onClose,
   onAdded,
   onError,
@@ -137,13 +139,13 @@ export const ShareModal: React.FC<ShareModalProps> = ({
     }
   }, [data]);
 
-  const handleClose = () => {
+  const handleClose = (action: 'skip' | 'pause' | 'done' = 'pause') => {
     if (data?.mode === 'pan' && session?.sessionId) {
       panRpc('closeShare', { sessionId: session.sessionId }).catch(() => {});
     } else if (data?.mode === 'telegram' && data.sessionId) {
       panRpc('tgClose', { sessionId: data.sessionId }).catch(() => {});
     }
-    onClose();
+    onClose(action);
   };
 
   const handleUnlockPwd = async (e: React.FormEvent) => {
@@ -155,6 +157,9 @@ export const ShareModal: React.FC<ShareModalProps> = ({
         link: session.link,
         pwd: pwd.trim(),
       });
+      if (session.sessionId && session.sessionId !== res.sessionId) {
+        void panRpc('closeShare', { sessionId: session.sessionId }).catch(() => {});
+      }
       const updated: PanOpenData = { ...res, mode: 'pan', link: session.link };
       setSession(updated);
       setEntries(updated.entries || []);
@@ -242,8 +247,11 @@ export const ShareModal: React.FC<ShareModalProps> = ({
         if (res?.errors?.length) {
           onError(res.errors[0]);
         }
-        onAdded(res?.added?.length || chosen.length);
-        handleClose();
+        const count = res?.added?.length ?? 0;
+        if (count > 0) {
+          onAdded(count);
+          handleClose('done');
+        }
       } else if (data.mode === 'telegram') {
         const ids = Array.from(tgSelected);
         if (!ids.length) return;
@@ -255,8 +263,11 @@ export const ShareModal: React.FC<ShareModalProps> = ({
         if (res?.errors?.length) {
           onError(res.errors[0]);
         }
-        onAdded(res?.added?.length || ids.length);
-        handleClose();
+        const count = res?.added?.length ?? 0;
+        if (count > 0) {
+          onAdded(count);
+          handleClose('done');
+        }
       }
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -282,7 +293,8 @@ export const ShareModal: React.FC<ShareModalProps> = ({
   return (
     <ModalDialog
       open={Boolean(data)}
-      onClose={handleClose}
+      onClose={() => handleClose()}
+      dismissDisabled={submitting || loadingDir || tgScanning}
       title={title}
       subtitle={
         isPan
@@ -310,7 +322,10 @@ export const ShareModal: React.FC<ShareModalProps> = ({
               {isPan && session?.downloadNote && (
                 <button
                   type="button"
-                  onClick={onOpenAccounts}
+                  onClick={() => {
+                    handleClose('pause');
+                    onOpenAccounts();
+                  }}
                   className="rounded-xl px-3 py-1.5 text-[0.75rem] font-medium"
                   style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
                 >
@@ -336,6 +351,16 @@ export const ShareModal: React.FC<ShareModalProps> = ({
         ) : undefined
       }
     >
+      {batch && (
+        <div className="mb-2 flex flex-wrap items-center gap-3 text-sm">
+          <button type="button" className="underline" disabled={submitting || loadingDir} onClick={() => handleClose('skip')}>
+            {tr('跳过当前项', 'Skip this link')}
+          </button>
+          <button type="button" className="underline" disabled={submitting || loadingDir} onClick={() => handleClose('pause')}>
+            {tr('暂停连续弹窗', 'Pause selection prompts')}
+          </button>
+        </div>
+      )}
       {/* Pan Password Gate */}
       {isPan && session?.needPassword ? (
         <form onSubmit={handleUnlockPwd} className="mx-auto max-w-[340px] py-8 text-center">

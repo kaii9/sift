@@ -5,6 +5,7 @@ import { useI18n } from '../lib/i18n';
 interface ModalDialogProps {
   open: boolean;
   onClose: () => void;
+  dismissDisabled?: boolean;
   title: string;
   subtitle?: string;
   widthClass?: string;
@@ -15,13 +16,14 @@ interface ModalDialogProps {
 /**
  * Native <dialog> modal following Modern Web Guidance:
  * - showModal() top-layer rendering with Escape support
- * - closedby="any" + pointerdown/up outside-dismiss fallback for WKWebView/Safari
+ * - Light dismiss + pointerdown/up outside-dismiss fallback for WKWebView/Safari
  * - overscroll-behavior: contain on :modal and ::backdrop
  * - no redundant role="dialog" or aria-modal="true"
  */
 export const ModalDialog: React.FC<ModalDialogProps> = ({
   open,
   onClose,
+  dismissDisabled = false,
   title,
   subtitle,
   widthClass = 'w-[min(92vw,620px)]',
@@ -51,7 +53,7 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
   }, [open]);
 
   const handleClose = () => {
-    onClose();
+    if (!ref.current?.open) onClose();
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDialogElement>) => {
@@ -68,7 +70,7 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
       const r = dialog.getBoundingClientRect();
       const outside =
         e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      if (outside) dialog.close('dismiss');
+      if (outside && !dismissDisabled) dialog.close('dismiss');
     }
     pointerDownOutside.current = false;
   };
@@ -77,8 +79,9 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
     <dialog
       ref={ref}
       aria-labelledby={titleId}
-      closedby="any"
+      closedby={dismissDisabled ? 'none' : 'any'}
       onClose={handleClose}
+      onCancel={(event) => { if (dismissDisabled) event.preventDefault(); }}
       onPointerDown={handlePointerDown}
       onPointerUp={handlePointerUp}
       className={`sift-dialog ${widthClass}`}
@@ -106,6 +109,7 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
           <button
             type="button"
             onClick={() => ref.current?.close('close')}
+            disabled={dismissDisabled}
             aria-label={tr('关闭窗口', 'Close dialog')}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-subtle-hover)]"
             style={{ color: 'var(--text-secondary)' }}

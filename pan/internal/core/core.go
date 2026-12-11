@@ -68,12 +68,13 @@ type ListProgressSink interface {
 
 // Options 是创建 Core 的参数。
 type Options struct {
-	Interactive bool // 桌面外壳可显示验证码；CLI 默认不等待人工输入。
-	DataDir     string
-	Defaults    config.Settings
-	Events      queue.EventSink
-	Protector   account.Protector // 账号加密方式，nil 表示用本平台默认（Windows 为 DPAPI）
-	AppVersion  string            // 软件版本（Telegram 登录时显示在它的「设备」列表里）
+	RemoveOutput func(queue.TaskView, []fsutil.DownloadReference) ([]string, error)
+	Interactive  bool // 桌面外壳可显示验证码；CLI 默认不等待人工输入。
+	DataDir      string
+	Defaults     config.Settings
+	Events       queue.EventSink
+	Protector    account.Protector // 账号加密方式，nil 表示用本平台默认（Windows 为 DPAPI）
+	AppVersion   string            // 软件版本（Telegram 登录时显示在它的「设备」列表里）
 }
 
 // Core 是软件核心。所有方法都可以并发调用。
@@ -115,7 +116,7 @@ func New(opts Options) (*Core, error) {
 	if opts.Interactive {
 		handler = captchas.ask
 	}
-	q, err := queue.New(queue.Options{DataDir: opts.DataDir, Defaults: opts.Defaults, Events: opts.Events, CaptchaHandler: handler})
+	q, err := queue.New(queue.Options{DataDir: opts.DataDir, Defaults: opts.Defaults, Events: opts.Events, CaptchaHandler: handler, RemoveOutput: opts.RemoveOutput})
 	if err != nil {
 		return nil, err
 	}

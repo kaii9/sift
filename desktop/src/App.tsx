@@ -41,14 +41,16 @@ import {
 import { VIEW_TRANSITION } from './lib/motion';
 import { providerLabel } from './lib/format';
 import { I18nProvider } from './lib/i18n';
-import { buildRecentTasks } from './lib/tasks';
+import { buildRecentTasks, mergeMediaTask } from './lib/tasks';
+import { detectBatch, errorMessage, useLinkBatch } from './lib/linkBatch';
+import { LinkBatchList } from './components/LinkBatchList';
 import { seedThumbCache } from './components/MediaThumb';
 import { AmbientBackground } from './components/AmbientBackground';
 import { Header } from './components/Header';
 import { MiniView } from './components/MiniView';
 import { CaptureView, type ClipboardHint, type FailedParse, type PendingParse } from './components/CaptureView';
 import type { LibraryFilter } from './components/LibraryView';
-import type { PanLinkObj, PanOpenData, ShareModalPayload, TgOpenData } from './components/ShareModal';
+import type { PanLinkObj, PanOpenData, ShareModalPayload } from './components/ShareModal';
 import type { CommentProgressState, PanCaptchaItem, SniffSessionState } from './components/ToolModals';
 import { ToastStack } from './components/ToastStack';
 
@@ -86,12 +88,18 @@ const ModalDialog = lazy(() =>
   import('./components/ModalDialog').then((m) => ({ default: m.ModalDialog })),
 );
 
+interface HistoryClearScope {
+  category: LibraryFilter;
+  source: string;
+  search: string;
+}
+
 interface PendingDeleteTarget {
   title: string;
   path: string;
   packageDir?: string;
-  onDeleteRecordOnly: () => Promise<void>;
-  onDeleteWithFile: () => Promise<void>;
+  onDeleteRecordOnly: () => Promise<boolean>;
+  onDeleteWithFile: () => Promise<boolean>;
 }
 
 function panPlatformFromTask(t: PanTask): string {
@@ -196,6 +204,8 @@ export function App() {
   const [pending, setPending] = useState<PendingParse[]>([]);
   const [videos, setVideos] = useState<ParsedVideo[]>([]);
   const [errors, setErrors] = useState<FailedParse[]>([]);
+  const [failedAdds, setFailedAdds] = useState<Array<{ video: ParsedVideo; optionIndex: number; error: string }>>([]);
+  const [retryingAdds, setRetryingAdds] = useState(false);
   const [clipboardHint, setClipboardHint] = useState<ClipboardHint | null>(null);
   const lastClipSeen = useRef('');
 
@@ -218,6 +228,8 @@ export function App() {
   const [recentParses, setRecentParses] = useState<HistoryRow[]>([]);
   const [pendingDelete, setPendingDelete] = useState<PendingDeleteTarget | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
+  const [historyClear, setHistoryClear] = useState<{ scope: HistoryClearScope; ids: number[] } | null>(null);
+  const [clearing, setClearing] = useState(false);
 
   // Account states
   const [biliAccount, setBiliAccount] = useState<BiliAccount>({ loggedIn: false });
@@ -502,7 +514,7 @@ export function App() {
           ...data.settings,
           language: data.settings.language === 'en' ? 'en' : 'zh',
         }));
-        setMediaTasks(data.tasks || []);
+        setMediaTasks((prev) => [...(data.tasks || [])].reverse().reduce(mergeMediaTask, prev));
         setSiteLogins(data.siteLogins || []);
         setGdriveState({
           available: data.gdrive.available,
@@ -545,51 +557,57 @@ export function App() {
   const settingsRef = useRef<AppSettings>(settings);
   settingsRef.current = settings;
 
-  // Enqueue ordinary HTTP direct file downloads into the multi-connection Go queue
-  const handleAddDirectUrls = useCallback(
-    async (urls: string[]) => {
-      const clean = urls.map((u) => u.trim()).filter(Boolean);
-      if (clean.length === 0) return;
-      try {
-        const res = await panRpc<{ added?: PanTask[]; errors?: string[] }>('addDirect', {
-          urls: clean,
-          saveDir: settingsRef.current.download_dir,
-        });
-        const added = res?.added || [];
-        const errs = res?.errors || [];
-        if (added.length > 0) {
-          for (const t of added) {
-            const matchedUrl = clean.find((u) => u.includes(t.name)) || clean[0];
-            mediaRpc('recordPanParse', {
-              pkey: `direct:${matchedUrl}`,
-              title: t.name || matchedUrl,
-              platform: '直链',
-              url: matchedUrl,
-              count: 1,
-              contentType: 'pan',
-            }).catch(() => {});
-          }
-          refreshRecentHistory();
-          notify(
-            'success',
-            tr(`已加入 ${added.length} 个多线程直链下载任务`, `Queued ${added.length} direct download(s)`),
-            added[0].name,
-          );
-        }
-        if (errs.length > 0) {
-          notify('warning', tr('部分直链添加失败', 'Some direct links failed'), errs[0]);
-        }
-      } catch (e) {
-        notify('error', tr('添加直链下载失败', 'Failed to add direct download'), e instanceof Error ? e.message : String(e));
-      }
-    },
-    [notify, refreshRecentHistory, tr],
-  );
+  const addDirect = useCallback(async (url: string) => {
+    const res = await panRpc<{ added?: PanTask[]; errors?: string[] }>('addDirect', {
+      urls: [url],
+      saveDir: settingsRef.current.download_dir,
+    });
+    const task = res.added?.[0];
+    if (!task) throw new Error(res.errors?.[0] || tr('直链添加失败', 'Could not queue the direct link'));
+    void mediaRpc('recordPanParse', {
+      pkey: `direct:${url}`, title: task.name || url, platform: '直链', url, count: 1, contentType: 'pan',
+    }).then(refreshRecentHistory).catch(() => {});
+    notify('success', tr('已加入下载队列', 'Added to downloads'), task.name);
+  }, [notify, refreshRecentHistory, tr]);
+
+  const startBatchVideo = useCallback(async (url: string, id: string) => {
+    setPending((prev) => {
+      if (prev.some((item) => item.url === url)) return prev;
+      return [{ id, url, status: tr('正在解析链接…', 'Parsing link…') }, ...prev];
+    });
+    try {
+      await mediaRpc('parse', { urls: [url] });
+    } catch (error) {
+      setPending((prev) => prev.filter((item) => item.id !== id));
+      throw error;
+    }
+  }, [tr]);
+
+  const expandForShare = useCallback(async () => {
+    if (!miniMode) return;
+    const applied = await setMiniMode(false);
+    if (applied) throw new Error(tr('请切换到主窗口后重试', 'Switch to the main window and retry'));
+    setMiniModeState(false);
+  }, [miniMode, tr]);
+
+  const batch = useLinkBatch({
+    blocked: Boolean(shareModal || collectionModal || accountsModal.open),
+    expand: expandForShare,
+    startVideo: startBatchVideo,
+    addDirect,
+    refreshHistory: refreshRecentHistory,
+  });
+  const { enqueue: enqueueBatch, resolveVideo: resolveBatchVideo, patch: patchBatch } = batch;
 
   // Subscribe to Media & Pan sidecar events
   useEffect(() => {
     if (!isTauri()) return;
     const unlisteners: Array<() => void> = [];
+    let disposed = false;
+    const trackListener = (unlisten: () => void) => {
+      if (disposed) unlisten();
+      else unlisteners.push(unlisten);
+    };
 
     listenMediaEvents(({ event, data }) => {
       const d = (data || {}) as Record<string, unknown>;
@@ -600,12 +618,14 @@ export function App() {
       } else if (event === 'parseResult') {
         const url = String(d.url || '');
         const video = d.video as ParsedVideo;
+        resolveBatchVideo(url);
         setPending((prev) => prev.filter((p) => p.url !== url));
         setVideos((prev) => [video, ...prev.filter((v) => v.videoId !== video.videoId)]);
         refreshRecentHistory();
       } else if (event === 'parseCollection') {
         const url = String(d.url || '');
         const col = d.collection as ParsedCollection;
+        resolveBatchVideo(url);
         setPending((prev) => prev.filter((p) => p.url !== url));
         setCollectionModal(col);
         refreshRecentHistory();
@@ -613,10 +633,17 @@ export function App() {
         const url = String(d.url || '');
         setPending((prev) => prev.filter((p) => p.url !== url));
         if (url) {
-          void handleAddDirectUrls([url]);
+          const id = resolveBatchVideo(url, undefined, true);
+          void addDirect(url).then(() => {
+            if (id) patchBatch(id, 'done');
+          }).catch((error) => {
+            if (id) patchBatch(id, 'failed', errorMessage(error));
+            notify('error', tr('添加直链下载失败', 'Failed to queue direct link'), errorMessage(error));
+          });
         }
       } else if (event === 'parseError') {
         const url = String(d.url || '');
+        resolveBatchVideo(url, String(d.message || tr('解析失败', 'Parsing failed')));
         setPending((prev) => prev.filter((p) => p.url !== url));
         setErrors((prev) => [
           {
@@ -631,11 +658,7 @@ export function App() {
         ]);
       } else if (event === 'taskUpdate') {
         const task = d.task as MediaTask;
-        setMediaTasks((prev) => {
-          const exists = prev.some((t) => t.id === task.id);
-          if (!exists) return [task, ...prev];
-          return prev.map((t) => (t.id === task.id ? task : t));
-        });
+        setMediaTasks((prev) => mergeMediaTask(prev, task));
       } else if (event === 'taskDone') {
         const task = d.task as MediaTask;
         const isEnNow = settingsRef.current.language === 'en';
@@ -684,7 +707,9 @@ export function App() {
       } else if (event === 'gdriveUpdate') {
         setGdriveJobs((d.jobs as GDriveJob[]) || []);
       }
-    }).then((u) => unlisteners.push(u));
+    }).then(trackListener).catch((error) => {
+      if (!disposed) notify('error', tr('无法订阅任务事件', 'Could not subscribe to task events'), errorMessage(error));
+    });
 
     listenPanEvents(({ event, data }) => {
       const d = (data || {}) as Record<string, unknown>;
@@ -715,6 +740,7 @@ export function App() {
                 platform: panPlatformFromTask(t),
                 filepath: t.filePath || t.saveDir || '',
                 packageDir: t.packageDir || '',
+                ownedFiles: t.ownedFiles || [],
                 size: t.size || 0,
                 kind: 'pan',
                 count: t.files || 1,
@@ -753,12 +779,15 @@ export function App() {
           })
           .catch(() => {});
       }
-    }).then((u) => unlisteners.push(u));
+    }).then(trackListener).catch((error) => {
+      if (!disposed) notify('error', tr('无法订阅任务事件', 'Could not subscribe to task events'), errorMessage(error));
+    });
 
     return () => {
+      disposed = true;
       unlisteners.forEach((fn) => fn());
     };
-  }, [notify, refreshAccounts, refreshRecentHistory, handleAddDirectUrls]);
+  }, [notify, refreshAccounts, refreshRecentHistory, addDirect, patchBatch, resolveBatchVideo, tr]);
 
   // Unified link submission (routes seamlessly to Video / Gallery / Direct File / Pan / BT / Telegram!)
   const handleSubmitText = useCallback(
@@ -770,140 +799,17 @@ export function App() {
       if (overrideText === undefined) setInput('');
 
       try {
-        const detected = await mediaRpc<{
-          videoUrls: string[];
-          directUrls: string[];
-          panUrls: string[];
-          tgUrls: string[];
-          magnets: string[];
-          hasPan: boolean;
-          hasTg: boolean;
-          hasDirect: boolean;
-          totalCount?: number;
-        }>('detectLinks', { text: raw });
-
-        const totalDetected =
-          detected.totalCount ??
-          (detected.videoUrls?.length || 0) +
-            (detected.directUrls?.length || 0) +
-            (detected.panUrls?.length || 0) +
-            (detected.tgUrls?.length || 0) +
-            (detected.magnets?.length || 0);
-        if (totalDetected >= 2) {
-          notify(
-            'info',
-            tr(`已从文本提取 ${totalDetected} 条链接`, `Extracted ${totalDetected} links`),
-            tr('正在批量分类解析，请稍候…', 'Batch parsing in progress…'),
-          );
+        const items = await detectBatch(raw);
+        if (items.length === 0) {
+          notify('warning', tr('未识别到有效链接', 'No valid links found'));
+          return;
         }
-
-        let handled = false;
-
-        // 0. Ordinary HTTP direct file links (.zip / .dmg / .iso / /releases/download/ ...)
-        if (detected.directUrls && detected.directUrls.length > 0) {
-          handled = true;
-          await handleAddDirectUrls(detected.directUrls);
-        }
-
-        // 1. Video / Gallery / Social Posts / Bilibili URLs
-        if (detected.videoUrls.length > 0) {
-          handled = true;
-          const newPending = detected.videoUrls.map((u) => ({
-            id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            url: u,
-            status: tr('正在连接并解析元数据…', 'Connecting & fetching metadata…'),
-          }));
-          setPending((prev) => {
-            const existing = new Set(prev.map((p) => p.url));
-            return [...newPending.filter((p) => !existing.has(p.url)), ...prev];
-          });
-          await mediaRpc('parse', { urls: detected.videoUrls });
-        }
-
-        // 2. Cloud Drives & Magnets (via unified Go sift-engine)
-        if (detected.hasPan) {
-          handled = true;
-          const panDet = await panRpc<{ shares?: PanLinkObj[] }>('detect', { text: raw });
-          const firstShare = panDet?.shares?.[0];
-          if (firstShare) {
-            const res = await panRpc<Omit<PanOpenData, 'mode' | 'link'>>('openShare', {
-              link: firstShare,
-              pwd: firstShare.pwd || '',
-            });
-            setShareModal({ ...res, mode: 'pan', link: firstShare });
-            if (!res.needPassword) {
-              const isTorrent = firstShare.provider === 'torrent';
-              const ptype = isTorrent ? 'torrent' : 'pan';
-              const platName = isTorrent
-                ? firstShare.extra?.kind === 'magnet' || firstShare.url.startsWith('magnet:')
-                  ? 'BT 磁力'
-                  : 'BT 种子'
-                : res.providerName || providerLabel(firstShare.provider);
-              mediaRpc('recordPanParse', {
-                pkey: `pan:${firstShare.provider}:${firstShare.id || firstShare.url}`,
-                title: res.title || firstShare.url,
-                platform: platName,
-                url: firstShare.url,
-                count: res.entries?.length || 0,
-                contentType: ptype,
-              })
-                .then(() => refreshRecentHistory())
-                .catch(() => {});
-            }
-          }
-        }
-
-        // 3. Telegram Channels & Messages (via unified Go sift-engine)
-        if (detected.hasTg) {
-          handled = true;
-          const tgUrl = detected.tgUrls[0] || raw;
-          try {
-            const res = await panRpc<Omit<TgOpenData, 'mode'>>('tgOpen', { url: tgUrl });
-            setShareModal({ ...res, mode: 'telegram' });
-            const tgPlat = res.kind === 'group' || res.kind === 'chat' ? 'Telegram 群组' : 'Telegram 频道';
-            mediaRpc('recordPanParse', {
-              pkey: `tg:${res.url || tgUrl}`,
-              title: res.title || tgUrl,
-              platform: tgPlat,
-              uploader: res.username ? `@${res.username}` : '',
-              url: res.url || tgUrl,
-              contentType: 'telegram',
-            })
-              .then(() => refreshRecentHistory())
-              .catch(() => {});
-          } catch (e) {
-            const msg = e instanceof Error ? e.message : String(e);
-            notify('warning', '无法打开 Telegram 频道', msg);
-            if (/登录|login|auth/i.test(msg)) {
-              setAccountsModal({ open: true, tab: 'telegram' });
-            }
-          }
-        }
-
-        if (!handled) {
-          // Try parsing raw string directly if it looks like a URL
-          if (/^https?:\/\//i.test(raw)) {
-            setPending((prev) => [
-              { id: `p-${Date.now()}`, url: raw, status: tr('正在解析链接…', 'Parsing link…') },
-              ...prev,
-            ]);
-            await mediaRpc('parse', { urls: [raw] });
-          } else {
-            notify(
-              'warning',
-              tr('未识别到有效链接', 'No valid links found'),
-              tr(
-                '支持视频/图文网址、普通文件直链、网盘、Telegram 及磁力链接',
-                'Supports video/post URLs, direct files, cloud drives, Telegram, and magnet links',
-              ),
-            );
-          }
-        }
-      } catch (e) {
-        notify('error', tr('解析请求失败', 'Parse request failed'), e instanceof Error ? e.message : String(e));
+        enqueueBatch(items);
+      } catch (error) {
+        notify('error', tr('解析请求失败', 'Parse request failed'), errorMessage(error));
       }
     },
-    [input, notify, handleAddDirectUrls, refreshRecentHistory, tr],
+    [input, notify, enqueueBatch, tr],
   );
 
   // Import links from a local text/markdown/url-list file
@@ -1132,7 +1038,7 @@ export function App() {
         section: section || null,
         precise,
       });
-      setMediaTasks((prev) => [task, ...prev.filter((t) => t.id !== task.id)]);
+      setMediaTasks((prev) => mergeMediaTask(prev, task));
       notify('info', tr('已加入传输队列', 'Added to downloads'), video.title);
     } catch (e) {
       notify('error', tr('添加下载失败', 'Failed to start download'), e instanceof Error ? e.message : String(e));
@@ -1143,6 +1049,8 @@ export function App() {
     pairs: Array<{ video: ParsedVideo; optionIndex: number }>,
   ) => {
     let added = 0;
+    const failed: typeof failedAdds = [];
+    const requested = new Set(pairs.map(({ video, optionIndex }) => `${video.videoId}:${optionIndex}`));
     for (const { video, optionIndex } of pairs) {
       try {
         const task = await mediaRpc<MediaTask>('download', {
@@ -1155,15 +1063,18 @@ export function App() {
           section: null,
           precise: false,
         });
-        setMediaTasks((prev) => [task, ...prev.filter((t) => t.id !== task.id)]);
+        setMediaTasks((prev) => mergeMediaTask(prev, task));
         added++;
-      } catch {
-        // continue remaining items
+      } catch (error) {
+        failed.push({ video, optionIndex, error: errorMessage(error) });
       }
     }
-    if (added > 0) {
-      notify('success', tr(`已批量加入 ${added} 个下载任务`, `Queued ${added} downloads`));
-    }
+    setFailedAdds((prev) => [...prev.filter(({ video, optionIndex }) => !requested.has(`${video.videoId}:${optionIndex}`)), ...failed]);
+    notify(
+      failed.length ? 'warning' : 'success',
+      tr(`加入队列 ${added} 项，失败 ${failed.length} 项`, `Queued ${added}, failed ${failed.length}`),
+      failed[0]?.error,
+    );
   };
 
   const handleDownloadCover = async (video: ParsedVideo) => {
@@ -1200,6 +1111,30 @@ export function App() {
       notify('error', '启动嗅探失败', e instanceof Error ? e.message : String(e));
     }
   };
+
+  const batchSummary = (
+    <>
+      <LinkBatchList items={batch.items} onRetry={batch.retry} />
+      {failedAdds.length > 0 && (
+        <details className="rounded-xl border border-[var(--border-subtle)] px-3 py-2 text-sm">
+          <summary>{tr(`${failedAdds.length} 项加入队列失败`, `${failedAdds.length} downloads could not be queued`)}</summary>
+          <button type="button" className="my-2 underline" disabled={retryingAdds} onClick={async () => {
+            setRetryingAdds(true);
+            try {
+              await handleDownloadAllVideos(failedAdds);
+            } finally {
+              setRetryingAdds(false);
+            }
+          }}>{tr('仅重试失败下载', 'Retry failed downloads')}</button>
+          <ul className="max-h-[10rem] overflow-auto">
+            {failedAdds.map(({ video, optionIndex, error }) => (
+              <li key={`${video.videoId}:${optionIndex}`}>{video.title} · {error}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </>
+  );
 
   // Unified Transfer metrics
   const mediaSpeed = useMemo(
@@ -1239,50 +1174,28 @@ export function App() {
 
   // Execute history record/file deletion (syncs Capture, Transfers & Library)
   const executeHistoryDelete = useCallback(
-    async (id: number, isParse: boolean, deleteFile: boolean, row?: HistoryRow) => {
+    async (id: number, isParse: boolean, deleteFile: boolean) => {
       try {
-        await mediaRpc('historyDelete', { id, isParse, deleteFile });
+        const result = await mediaRpc<{ deletedFile: boolean }>('historyDelete', { id, isParse, deleteFile });
         setLibRows((prev) => prev.filter((r) => r.id !== id));
-        setRecentDownloads((prev) => prev.filter((r) => r.id !== id));
         if (isParse) {
           setRecentParses((prev) => prev.filter((r) => r.id !== id));
-        }
-        // Also prune matching live completed tasks so TransfersView doesn't show stale rows
-        if (!isParse) {
-          const fp = row?.filepath;
-          setMediaTasks((prev) =>
-            prev.filter((t) => {
-              const isDone = t.status === 'done' || t.status === 'exists';
-              if (!isDone) return true;
-              if (t.historyId === id) return false;
-              if (fp && t.filepath === fp) return false;
-              return true;
-            }),
-          );
-          if (fp) {
-            const matchPan = panTasksRef.current.filter((t) => t.status === 'completed' && t.filePath === fp);
-            if (matchPan.length > 0) {
-              panRpc('removeMany', {
-                ids: matchPan.map((t) => t.id),
-                deleteFile: false,
-                removeHistory: false,
-              }).catch(() => {});
-            }
-          }
+        } else {
+          setRecentDownloads((prev) => prev.filter((r) => r.id !== id));
+          setMediaTasks((prev) => prev.filter((task) => task.historyId !== id));
         }
         refreshRecentHistory();
-        notify(
-          'info',
-          deleteFile
-            ? tr('已删除本地文件及记录', 'Deleted local file and record')
-            : tr('已删除记录（保留本地文件）', 'Removed record (local file kept)'),
-        );
+        notify('info', deleteFile && result.deletedFile
+          ? tr('已删除归属文件及记录', 'Removed owned files and record')
+          : tr('已删除记录，未移除本地文件', 'Removed record, no local files removed'));
+        return true;
       } catch (e) {
         notify(
           'error',
           deleteFile ? tr('删除本地文件失败', 'Failed to delete local file') : tr('删除记录失败', 'Failed to remove record'),
           e instanceof Error ? e.message : String(e),
         );
+        return false;
       }
     },
     [notify, refreshRecentHistory, tr],
@@ -1291,15 +1204,15 @@ export function App() {
   const requestHistoryDelete = useCallback(
     (id: number, isParse: boolean, deleteFile = false, row?: HistoryRow) => {
       if (!deleteFile || isParse) {
-        void executeHistoryDelete(id, isParse, false, row);
+        void executeHistoryDelete(id, isParse, false);
         return;
       }
       setPendingDelete({
         title: row?.title || '已下载内容',
         path: row?.packageDir || row?.filepath || '',
         packageDir: row?.packageDir,
-        onDeleteRecordOnly: () => executeHistoryDelete(id, false, false, row),
-        onDeleteWithFile: () => executeHistoryDelete(id, false, true, row),
+        onDeleteRecordOnly: () => executeHistoryDelete(id, false, false),
+        onDeleteWithFile: () => executeHistoryDelete(id, false, true),
       });
     },
     [executeHistoryDelete],
@@ -1310,20 +1223,22 @@ export function App() {
       try {
         const target = mediaTasksRef.current.find((t) => t.id === taskId);
         const isDone = target ? target.status === 'done' || target.status === 'exists' : false;
-        await mediaRpc('taskRemove', { taskId, deleteFile, removeHistory: isDone });
+        const result = await mediaRpc<{ deletedFile: boolean }>('taskRemove', { taskId, deleteFile, removeHistory: isDone });
         setMediaTasks((prev) => prev.filter((t) => t.id !== taskId));
         if (isDone) {
           refreshRecentHistory();
           if (tab === 'library') loadLibrary(libFilter, libSearch, libSource);
           notify(
             'info',
-            deleteFile
+            deleteFile && result.deletedFile
               ? tr('已删除本地文件及记录', 'Deleted local file and record')
-              : tr('已删除记录（保留本地文件）', 'Removed record (local file kept)'),
+              : tr('已删除记录，未移除本地文件', 'Removed record, no local files removed'),
           );
         }
+        return true;
       } catch (e) {
         notify('error', tr('操作失败', 'Action failed'), e instanceof Error ? e.message : String(e));
+        return false;
       }
     },
     [notify, refreshRecentHistory, tab, loadLibrary, libFilter, libSearch, libSource, tr],
@@ -1334,19 +1249,21 @@ export function App() {
       try {
         const target = panTasksRef.current.find((t) => t.id === taskId);
         const isDone = target?.status === 'completed';
-        await panRpc('removeMany', { ids: [taskId], deleteFile, removeHistory: Boolean(isDone) });
+        const result = await panRpc<{ deletedFile: boolean }>('removeMany', { ids: [taskId], deleteFile, removeHistory: Boolean(isDone) });
         if (isDone) {
           refreshRecentHistory();
           if (tab === 'library') loadLibrary(libFilter, libSearch, libSource);
           notify(
             'info',
-            deleteFile
+            deleteFile && result.deletedFile
               ? tr('已删除本地文件及记录', 'Deleted local file and record')
-              : tr('已删除记录（保留本地文件）', 'Removed record (local file kept)'),
+              : tr('已删除记录，未移除本地文件', 'Removed record, no local files removed'),
           );
         }
+        return true;
       } catch (e) {
         notify('error', tr('网盘任务操作失败', 'Task action failed'), e instanceof Error ? e.message : String(e));
+        return false;
       }
     },
     [notify, refreshRecentHistory, tab, loadLibrary, libFilter, libSearch, libSource, tr],
@@ -1445,6 +1362,7 @@ export function App() {
           input={input}
           onInputChange={setInput}
           onSubmit={handleSubmitText}
+          batchSummary={batchSummary}
           onImportTextFile={() => void handleImportTextFile()}
           parsing={pending.length > 0}
           pending={pending}
@@ -1462,8 +1380,10 @@ export function App() {
           onPanAction={(action, taskId, del) => void handlePanAction(action, taskId, del)}
           onRevealPath={handleRevealPath}
           onClearAll={() => {
+            batch.reset();
             setVideos([]);
             setErrors([]);
+            setFailedAdds([]);
             setPending([]);
           }}
         />
@@ -1493,6 +1413,7 @@ export function App() {
                 input={input}
                 onInputChange={setInput}
                 onSubmit={handleSubmitText}
+                batchSummary={batchSummary}
                 onImportTextFile={() => void handleImportTextFile()}
                 parsing={pending.length > 0}
                 pending={pending}
@@ -1550,8 +1471,10 @@ export function App() {
                 }}
                 onRemoveVideo={(vid) => setVideos((prev) => prev.filter((v) => v.videoId !== vid))}
                 onClearAll={() => {
+                  batch.reset();
                   setVideos([]);
                   setErrors([]);
+                  setFailedAdds([]);
                   setPending([]);
                 }}
                 onRetryError={(url, errId) => {
@@ -1560,7 +1483,7 @@ export function App() {
                 }}
                 onDismissError={(errId) => setErrors((prev) => prev.filter((e) => e.id !== errId))}
                 onOpenSniff={(url) => handleOpenSniff(url, 'auto')}
-                onDownloadDirect={(url) => void handleAddDirectUrls([url])}
+                onDownloadDirect={(url) => void addDirect(url).catch((error) => notify('error', tr('直链添加失败', 'Could not queue the direct link'), errorMessage(error)))}
                 onOpenLoginForUrl={(url) => {
                   if (/bilibili\.com|b23\.tv/i.test(url)) {
                     setAccountsModal({ open: true, tab: 'bili' });
@@ -1716,11 +1639,19 @@ export function App() {
                   onDelete={(row, isParse, deleteFile) => {
                     requestHistoryDelete(row.id, isParse, deleteFile, row);
                   }}
-                  onClearAll={async (isParse) => {
-                    await mediaRpc('historyClear', { isParse }).catch(() => {});
-                    setLibRows([]);
-                    refreshRecentHistory();
-                    notify('info', tr('已清空当前列表记录（本地文件已保留）', 'Cleared list records (local files kept)'));
+                  onClearAll={async () => {
+                    if (clearing) return;
+                    setClearing(true);
+                    const scope = { category: libFilter, source: libSource || 'all', search: libSearch };
+                    try {
+                      const ids = await mediaRpc<number[]>('historyClearPreview', { scope });
+                      if (ids.length) setHistoryClear({ scope, ids });
+                      else notify('info', tr('当前筛选没有匹配记录', 'No records match these filters'));
+                    } catch (error) {
+                      notify('error', tr('无法预览清空范围', 'Could not preview clear operation'), errorMessage(error));
+                    } finally {
+                      setClearing(false);
+                    }
                   }}
                   onRefresh={() => {
                     loadLibrary(libFilter, libSearch, libSource);
@@ -1737,21 +1668,71 @@ export function App() {
 
       {/* Lazy-mounted Native <dialog> Modals — zero cold-start JS parse cost */}
       <Suspense fallback={null}>
-        {shareModal && (
+        {(batch.activeShare || shareModal) && (
           <ShareModal
-            data={shareModal}
+            key={batch.activeShare?.id || 'standalone'}
+            data={batch.activeShare?.data || shareModal}
             defaultDownloadDir={settings.download_dir}
-            onClose={() => setShareModal(null)}
+            batch={Boolean(batch.activeShare)}
+            onClose={(action) => {
+              if (batch.activeShare) batch.closeShare(action);
+              else setShareModal(null);
+            }}
             onAdded={(count) => {
-              notify('success', `已添加 ${count} 个任务到传输队列`);
-              setTab('transfers');
+              notify('success', tr(`已添加 ${count} 个下载任务`, `Queued ${count} downloads`));
+              if (!batch.activeShare) setTab('transfers');
             }}
-            onError={(msg) => notify('error', '网盘/频道操作失败', msg)}
-            onOpenAccounts={() => {
-              setShareModal(null);
-              setAccountsModal({ open: true, tab: 'pan' });
-            }}
+            onError={(msg) => notify('error', tr('网盘/频道操作失败', 'Share or channel action failed'), msg)}
+            onOpenAccounts={() => setAccountsModal({ open: true, tab: 'pan' })}
           />
+        )}
+
+        {historyClear && (
+          <ModalDialog
+            open
+            dismissDisabled={clearing}
+            title={tr(`清空 ${historyClear.ids.length} 条记录？`, `Clear ${historyClear.ids.length} records?`)}
+            subtitle={tr('本地文件将保留。', 'Local files will be kept.')}
+            onClose={() => { if (!clearing) setHistoryClear(null); }}
+            footer={
+              <>
+                <button type="button" disabled={clearing} onClick={() => setHistoryClear(null)}>{tr('取消', 'Cancel')}</button>
+                <button
+                  type="button"
+                  disabled={clearing}
+                  className="rounded-lg bg-[var(--danger)] px-3 py-1.5 text-white"
+                  onClick={async () => {
+                    setClearing(true);
+                    try {
+                      const count = await mediaRpc<number>('historyClear', historyClear);
+                      setHistoryClear(null);
+                      void loadLibrary();
+                      refreshRecentHistory();
+                      notify('success', tr(`已清空 ${count} 条记录`, `Cleared ${count} records`));
+                    } catch (error) {
+                      notify('error', tr('清空记录失败', 'Could not clear records'), errorMessage(error));
+                    } finally {
+                      setClearing(false);
+                    }
+                  }}
+                >
+                  {clearing ? tr('处理中…', 'Clearing…') : tr('确认清空', 'Clear records')}
+                </button>
+              </>
+            }
+          >
+            <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
+              <dt>{tr('分类', 'Category')}</dt>
+              <dd>{({
+                all: tr('全部下载', 'All downloads'), video: tr('视频与图文', 'Videos and posts'),
+                cloud: tr('网盘', 'Cloud drives'), bttg: 'BT / TG', parses: tr('解析历史', 'Parse history'),
+              })[historyClear.scope.category]}</dd>
+              <dt>{tr('来源', 'Source')}</dt>
+              <dd>{historyClear.scope.source === 'all' ? tr('全部来源', 'All sources') : providerLabel(historyClear.scope.source, lang)}</dd>
+              <dt>{tr('关键词', 'Search')}</dt>
+              <dd className="break-all">{historyClear.scope.search || tr('不限', 'Any')}</dd>
+            </dl>
+          </ModalDialog>
         )}
 
         {collectionModal && (
@@ -1858,6 +1839,7 @@ export function App() {
         {pendingDelete && (
           <ModalDialog
             open={Boolean(pendingDelete)}
+            dismissDisabled={deletingBusy}
             onClose={() => !deletingBusy && setPendingDelete(null)}
             title={tr('确认删除本地文件及记录？', 'Delete local file & record?')}
             subtitle={tr('此操作会将目标文件夹中的对应文件移出/删除，并清除软件记录', 'Deletes both the local file/folder on disk and the record in Sift')}
@@ -1881,10 +1863,9 @@ export function App() {
                       const target = pendingDelete;
                       setDeletingBusy(true);
                       try {
-                        await target.onDeleteRecordOnly();
+                        if (await target.onDeleteRecordOnly()) setPendingDelete(null);
                       } finally {
                         setDeletingBusy(false);
-                        setPendingDelete(null);
                       }
                     }}
                     className="rounded-xl px-3.5 py-2 text-[0.8125rem] font-medium transition-colors hover:bg-[var(--bg-subtle-hover)] disabled:opacity-50"
@@ -1902,10 +1883,9 @@ export function App() {
                       const target = pendingDelete;
                       setDeletingBusy(true);
                       try {
-                        await target.onDeleteWithFile();
+                        if (await target.onDeleteWithFile()) setPendingDelete(null);
                       } finally {
                         setDeletingBusy(false);
-                        setPendingDelete(null);
                       }
                     }}
                     className="rounded-xl px-4 py-2 text-[0.8125rem] font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"

@@ -95,7 +95,7 @@ func addT(t *testing.T, m *Manager, name string) TaskView {
 }
 
 func TestTempTransferLifecycle(t *testing.T) {
-	fs := &fileServer{data: randBytes(2 << 20)}
+	fs := &fileServer{data: randBytes(2 << 20), firstChunk: make(chan struct{}, 1)}
 	srv := httptest.NewServer(fs)
 	defer srv.Close()
 	dataDir, dlDir := t.TempDir(), t.TempDir()
@@ -104,6 +104,7 @@ func TestTempTransferLifecycle(t *testing.T) {
 	m, _ := New(Options{DataDir: dataDir, Defaults: defaultsFor(dlDir), Events: newRecorder()})
 	m.Register("xfer", r)
 	m.Start()
+	defer m.Close()
 
 	// 1. 完成后自动清理，且只转存一次
 	v := addT(t, m, "a")
@@ -113,14 +114,28 @@ func TestTempTransferLifecycle(t *testing.T) {
 		t.Fatalf("应该只转存一次：%d", n)
 	}
 
-	// 2. 删除暂停中的任务也会清理；清理失败进入待清理清单
-	fs.setSlow(20 * time.Millisecond)
+	// 完成先于暂停时，Pause 保留 completed。旧测试的限速无法排除此顺序。
+	if err := m.Pause(v.ID); err != nil || status(m, v.ID) != StatusCompleted {
+		t.Fatalf("暂停已完成任务：status=%s, err=%v", status(m, v.ID), err)
+	}
+
+	// 一旦发送首段数据，服务端等待客户端取消，使下载中的暂停可重复。
+	fs.pauseAfterChunk.Store(true)
 	r.mu.Lock()
 	r.failNext = 1
 	r.mu.Unlock()
 	v2 := addT(t, m, "b")
-	waitFor(t, "b 开始下载", func() bool { g, _ := m.Get(v2.ID); return g.Downloaded > 0 })
-	m.Pause(v2.ID)
+	select {
+	case <-fs.firstChunk:
+	case <-time.After(5 * time.Second):
+		t.Fatal("未收到 b 的首段传输")
+	}
+	if got := status(m, v2.ID); got != StatusRunning {
+		t.Fatalf("暂停前任务状态为 %s", got)
+	}
+	if err := m.Pause(v2.ID); err != nil {
+		t.Fatal(err)
+	}
 	waitFor(t, "b 已暂停", func() bool { return status(m, v2.ID) == StatusPaused })
 	m.Remove(v2.ID, false)
 	waitFor(t, "清理失败后记入待清理", func() bool { return m.PendingCleanups() == 1 })

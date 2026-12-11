@@ -33,6 +33,7 @@ interface MiniViewProps {
   input: string;
   onInputChange: (val: string) => void;
   onSubmit: (rawText?: string) => void;
+  batchSummary?: React.ReactNode;
   onImportTextFile: () => void;
   parsing: boolean;
   pending: PendingParse[];
@@ -60,6 +61,7 @@ export const MiniView: React.FC<MiniViewProps> = ({
   input,
   onInputChange,
   onSubmit,
+  batchSummary,
   onImportTextFile,
   parsing,
   pending,
@@ -290,6 +292,8 @@ export const MiniView: React.FC<MiniViewProps> = ({
       {/* Scrollable Core Status, Parsed Items & Live Transfers */}
       <div className="sift-scroll flex-1 space-y-2 px-3 pb-3">
         {/* Pending items */}
+          {batchSummary}
+
         {pending.length > 0 && (
           <div
             className="flex items-center gap-2 rounded-xl px-3 py-2 text-[0.75rem]"

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,13 +31,22 @@ var (
 	ErrNotFound = errors.New("任务不存在")
 )
 
-type removeCause struct{ deleteFile bool }
+var errRemove = errors.New("用户删除")
 
-func (removeCause) Error() string { return "用户删除" }
+type removeResult struct {
+	deleted bool
+	err     error
+}
+
+type removeRequest struct {
+	deleteFile bool
+	result     chan removeResult
+}
 
 // Options 是创建 Manager 的参数。
 type Options struct {
 	CaptchaHandler engine.CaptchaHandler
+	RemoveOutput   func(TaskView, []fsutil.DownloadReference) ([]string, error)
 	DataDir        string          // 保存任务列表和设置的目录
 	Defaults       config.Settings // 默认设置
 	Events         EventSink
@@ -45,6 +55,7 @@ type Options struct {
 // Manager 管理所有下载任务。所有方法都可以并发调用。
 type Manager struct {
 	captchaHandler engine.CaptchaHandler
+	removeOutput   func(TaskView, []fsutil.DownloadReference) ([]string, error)
 	dataDir        string
 	defaults       config.Settings
 	events         EventSink
@@ -78,6 +89,7 @@ type Manager struct {
 }
 
 type job struct {
+	removal  *removeRequest
 	cancel   context.CancelCauseFunc
 	dl       *engine.Download
 	received atomic.Int64
@@ -98,6 +110,7 @@ func New(opts Options) (*Manager, error) {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	m := &Manager{
 		captchaHandler: opts.CaptchaHandler,
+		removeOutput:   opts.RemoveOutput,
 		dataDir:        opts.DataDir,
 		defaults:       opts.Defaults,
 		events:         opts.Events,
@@ -382,21 +395,36 @@ func (m *Manager) resumeLocked(t *Task) bool {
 
 // Remove 删除任务。未完成的临时文件总是会删除；deleteFile 为 true 时连已下载完成的文件也删除。
 func (m *Manager) Remove(id string, deleteFile bool) error {
+	_, err := m.RemoveWithResult(id, deleteFile)
+	return err
+}
+
+func (m *Manager) RemoveWithResult(id string, deleteFile bool) (bool, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	t := m.tasks[id]
 	if t == nil {
-		return nil
+		m.mu.Unlock()
+		return false, nil
 	}
 	if j := m.jobs[id]; j != nil {
+		if j.removal != nil {
+			m.mu.Unlock()
+			return false, errors.New("任务正在删除")
+		}
+		result := make(chan removeResult, 1)
+		j.removal = &removeRequest{deleteFile: deleteFile, result: result}
 		j.phase = "正在删除"
-		j.cancel(removeCause{deleteFile: deleteFile}) // 下载协程退出后再删文件
-		return nil
+		j.cancel(errRemove)
+		m.mu.Unlock()
+		outcome := <-result
+		return outcome.deleted, outcome.err
 	}
-	m.stopTimerLocked(id)
-	m.removeLocked(t, t.Status == StatusCompleted, deleteFile)
-	m.scheduleLocked()
-	return nil
+	defer m.mu.Unlock()
+	deleted, err := m.removeLocked(t, t.Status == StatusCompleted, deleteFile)
+	if err == nil {
+		m.scheduleLocked()
+	}
+	return deleted, err
 }
 
 // PauseAll 暂停所有任务。
@@ -684,6 +712,17 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 	if err := m.finalize(t); err != nil {
 		return err
 	}
+	m.mu.Lock()
+	t.OwnedFiles = []string{t.FilePath}
+	if src.OutputFiles != nil {
+		t.OwnedFiles = src.OutputFiles(t.FilePath)
+		if t.PackageDir == "" {
+			if info, err := os.Stat(t.FilePath); err == nil && info.IsDir() {
+				t.PackageDir = t.FilePath
+			}
+		}
+	}
+	m.mu.Unlock()
 	// 善后（例如删除临时转存到网盘里的文件）。失败不影响下载结果，记下来稍后重试。
 	if f, ok := res.(Finisher); ok {
 		m.mu.Lock()
@@ -849,12 +888,16 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 	defer m.mu.Unlock()
 	delete(m.jobs, t.ID)
 	cause := context.Cause(ctx)
-	var rc removeCause
+	if request := j.removal; request != nil {
+		deleted, removeErr := m.removeLocked(t, err == nil, request.deleteFile)
+		request.result <- removeResult{deleted: deleted, err: removeErr}
+		if removeErr == nil {
+			m.scheduleLocked()
+			return
+		}
+		t.Error = removeErr.Error()
+	}
 	switch {
-	case errors.As(cause, &rc):
-		m.removeLocked(t, err == nil, rc.deleteFile)
-		m.scheduleLocked()
-		return
 	case err == nil:
 		t.Status = StatusCompleted
 		t.FinishedAt = time.Now().UnixMilli()
@@ -862,7 +905,7 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 		t.AutoRetries = 0
 		t.Downloaded = t.Size
 		t.State = engine.State{Size: t.Size, Started: true}
-	case errors.Is(cause, errPause):
+	case j.removal != nil || errors.Is(cause, errPause):
 		t.Status = StatusPaused
 	case errors.Is(cause, errShutdown):
 		t.Status = StatusQueued // 下次启动继续
@@ -917,27 +960,65 @@ func (m *Manager) stopTimerLocked(id string) {
 }
 
 // removeLocked 从列表删除任务，并删除临时文件；completed && deleteFile 时连正式文件及变空的打包文件夹一并删除。
-func (m *Manager) removeLocked(t *Task, completed, deleteFile bool) {
-	m.finishInBackgroundLocked(t) // 例如删除临时转存到网盘里的文件
-	if t.FilePath != "" {
-		removePath(t.FilePath + partialExt)
-		if completed && deleteFile {
-			wholePkg := t.Provider == "torrent"
-			_, _ = fsutil.SafeDeleteDownload(t.FilePath, t.PackageDir, m.settings.DownloadDir, wholePkg, func(p string) error {
-				removePath(p)
-				return nil
-			})
+func (m *Manager) removeLocked(t *Task, completed, deleteFile bool) (bool, error) {
+	deleted := false
+	if completed && deleteFile {
+		var err error
+		var paths []string
+		refs := m.downloadReferencesLocked(t.ID)
+		if m.removeOutput != nil {
+			paths, err = m.removeOutput(m.viewLocked(t), refs)
+		} else {
+			paths, err = fsutil.RemoveOwnedFiles(t.FilePath, t.PackageDir, m.settings.DownloadDir, t.OwnedFiles, refs, os.Remove)
+		}
+		deleted = len(paths) > 0
+		if err != nil {
+			if deleted {
+				t.OwnedFiles = fsutil.RemainingOwnedFiles(t.FilePath, t.OwnedFiles, paths)
+				m.saveLocked()
+			}
+			return deleted, err
 		}
 	}
+	m.stopTimerLocked(t.ID)
+	m.finishInBackgroundLocked(t)
+	if t.FilePath != "" {
+		removePath(t.FilePath + partialExt)
+	}
 	delete(m.tasks, t.ID)
-	for i, id := range m.order {
-		if id == t.ID {
-			m.order = append(m.order[:i], m.order[i+1:]...)
-			break
-		}
+	if i := slices.Index(m.order, t.ID); i >= 0 {
+		m.order = slices.Delete(m.order, i, i+1)
 	}
 	m.saveLocked()
 	m.events.TaskRemoved(t.ID)
+	return deleted, nil
+}
+
+func (m *Manager) RecordRemovedOutputs(id string, deleted []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if task := m.tasks[id]; task != nil {
+		task.OwnedFiles = fsutil.RemainingOwnedFiles(task.FilePath, task.OwnedFiles, deleted)
+		m.saveLocked()
+		m.events.TaskUpdated(m.viewLocked(task))
+	}
+}
+
+func (m *Manager) DownloadReferences(exclude string) []fsutil.DownloadReference {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.downloadReferencesLocked(exclude)
+}
+
+func (m *Manager) downloadReferencesLocked(exclude string) []fsutil.DownloadReference {
+	var refs []fsutil.DownloadReference
+	for _, task := range m.tasks {
+		if task.ID == exclude {
+			continue
+		}
+		refs = append(refs, fsutil.DownloadReference{Files: append(slices.Clone(task.OwnedFiles), task.FilePath)})
+	}
+	return refs
 }
 
 // removePath 删除下载的文件；BT 种子的任务是一个文件夹，连里面的东西一起删。
@@ -975,6 +1056,7 @@ func (m *Manager) viewLocked(t *Task) TaskView {
 		PackageDir: t.PackageDir,
 		SourceKind: t.SourceKind,
 		FilePath:   t.FilePath,
+		OwnedFiles: slices.Clone(t.OwnedFiles),
 		FileExists: fileExists,
 		Size:       t.Size,
 		Downloaded: t.Downloaded,

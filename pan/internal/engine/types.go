@@ -33,6 +33,8 @@ type Source struct {
 	MaxChunk int64
 	// FileName 是服务器或平台给出的文件名，可以为空。
 	FileName string
+	// OutputFiles maps a completed download target to the files written by a custom Fetch.
+	OutputFiles func(path string) []string
 	// Decrypt 不为 nil 时，返回一个从 offset 处开始解密的流（Mega 用）。
 	Decrypt func(offset int64) cipher.Stream
 	// Verify 不为 nil 时，下载完成后用它校验文件是否完整（返回错误表示文件损坏）。

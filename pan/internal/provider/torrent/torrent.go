@@ -408,6 +408,14 @@ func (r *Resolver) Resolve(_ context.Context, raw json.RawMessage, _ bool) (*eng
 		Fetch: func(ctx context.Context, path string, report func(engine.FetchProgress)) error {
 			return r.m.fetch(ctx, mi, &info, src.Files, size, path, report)
 		},
+		OutputFiles: func(path string) []string {
+			baseDir, relative := layout(&info, path)
+			paths := make([]string, 0, len(src.Files))
+			for _, i := range src.Files {
+				paths = append(paths, filepath.Join(baseDir, relative(i)))
+			}
+			return paths
+		},
 		// BT 的每一块数据收到时都按种子里的哈希校验过了
 		Verify:     func(context.Context, string) error { return nil },
 		VerifyName: "BT 分块哈希",
