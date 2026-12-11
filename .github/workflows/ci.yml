@@ -33,7 +33,19 @@ jobs:
       - name: go vet
         run: go vet -tags nowebtorrent,purego_utp ./...
       - name: go test (-race)
-        run: go test -race -tags nowebtorrent,purego_utp ./...
+        shell: bash
+        run: |
+          set +e
+          set -o pipefail
+          LOG="${RUNNER_TEMP:-/tmp}/gotest.log"
+          go test -race -tags nowebtorrent,purego_utp ./... 2>&1 | tee "$LOG"
+          rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -E '(--- FAIL:|FAIL\t|\.go:[0-9]+:|panic:|DATA RACE|timeout|exit status)' "$LOG" | head -n 10 | while IFS= read -r line; do
+              echo "::error title=go test (-race)::${line}"
+            done
+            exit "$rc"
+          fi
       - name: 编译 sift-engine 静态二进制
         shell: bash
         run: |
