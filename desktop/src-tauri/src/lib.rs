@@ -1,4 +1,6 @@
 mod sidecar;
+#[cfg(feature = "package-smoke")]
+mod package_smoke;
 
 use serde_json::Value;
 use sidecar::{EngineHub, EngineStatus};
@@ -33,6 +35,8 @@ fn reveal_window_once(app: &AppHandle) {
 #[tauri::command]
 fn window_ready(app: AppHandle) {
     reveal_window_once(&app);
+    #[cfg(feature = "package-smoke")]
+    package_smoke::on_window_ready(&app);
 }
 
 #[tauri::command]

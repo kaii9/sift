@@ -95,7 +95,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: 构建 Windows 安装包与便携版
         shell: pwsh
-        run: ./scripts/build_win.ps1
+        run: ./scripts/build_win.ps1 -PackageSmoke
       - name: 实际安装并通过桌面宿主完成下载
         shell: pwsh
         run: |

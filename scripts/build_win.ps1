@@ -1,4 +1,6 @@
-﻿$ErrorActionPreference = "Stop"
+﻿param([switch]$PackageSmoke)
+
+$ErrorActionPreference = "Stop"
 Set-Location (Split-Path -Parent $PSScriptRoot)
 
 Write-Host "=== 1/3 编译统一 Go 1.25 引擎 (sift-engine.exe) 并准备内置 yt-dlp / FFmpeg / QuickJS ==="
@@ -46,7 +48,9 @@ Write-Host "=== 2/3 编译 React/TS 前端与 Tauri 2 Windows 宿主 ==="
 Push-Location desktop
 npm ci
 if ($LASTEXITCODE -ne 0) { throw "前端依赖安装失败" }
-npx tauri build --bundles nsis --config src-tauri/tauri.nsis.conf.json
+$tauriArgs = @("tauri", "build", "--bundles", "nsis", "--config", "src-tauri/tauri.nsis.conf.json")
+if ($PackageSmoke) { $tauriArgs += @("--features", "package-smoke") }
+npx @tauriArgs
 if ($LASTEXITCODE -ne 0) { throw "NSIS 构建失败" }
 Pop-Location
 
