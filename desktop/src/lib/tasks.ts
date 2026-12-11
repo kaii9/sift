@@ -188,3 +188,11 @@ export function formatShortDir(dir: string, lang: LanguageMode = 'zh'): string {
   const tail = parts.slice(-2).map((seg) => (seg === 'Downloads' && lang !== 'en' ? '下载' : seg));
   return tail.join(' / ');
 }
+
+
+export function mergeMediaTask(tasks: MediaTask[], incoming: MediaTask): MediaTask[] {
+  const existing = tasks.find((task) => task.id === incoming.id);
+  if (!existing) return [incoming, ...tasks];
+  if ((existing.rev ?? 0) >= (incoming.rev ?? 0)) return tasks;
+  return tasks.map((task) => task.id === incoming.id ? incoming : task);
+}

@@ -99,6 +99,20 @@ func main() {
 		Events:      bridge,
 		Protector:   prot,
 		AppVersion:  *appVerFlag,
+		RemoveOutput: func(task queue.TaskView, refs []fsutil.DownloadReference) ([]string, error) {
+			stored, err := hist.DownloadReferences(0, panHistoryKey(task))
+			if err != nil {
+				return nil, err
+			}
+			refs = append(refs, stored...)
+			refs = append(refs, mediaEng.DownloadReferences(0, 0)...)
+			deleted, err := fsutil.RemoveOwnedFiles(task.FilePath, task.PackageDir, settingsStore.Get().DownloadDir, task.OwnedFiles, refs, sift.TrashFile)
+			if err != nil && len(deleted) > 0 {
+				remaining := fsutil.RemainingOwnedFiles(task.FilePath, task.OwnedFiles, deleted)
+				err = errors.Join(err, hist.UpdateOwnedFilesForKey(panHistoryKey(task), remaining))
+			}
+			return deleted, err
+		},
 	})
 	if err != nil {
 		fatal("网盘/BT 核心启动失败：" + err.Error())
@@ -229,6 +243,7 @@ type server struct {
 	stop     context.CancelFunc
 	mu       sync.Mutex
 	inflight map[int64]context.CancelFunc
+	removeMu sync.Mutex
 	wg       sync.WaitGroup
 	once     sync.Once
 }
@@ -236,11 +251,11 @@ type server struct {
 var inlineMethods = map[string]bool{
 	"ping": true, "cancel": true, "detect": true, "detectLinks": true,
 	"settingsGet": true, "settingsSave": true, "openPath": true, "revealPath": true, "openUrl": true,
-	"taskList": true, "taskPause": true, "taskResume": true, "taskCancel": true, "taskRemove": true,
+	"taskList": true, "taskPause": true, "taskCancel": true,
 	"taskClearDone": true, "taskRetryFailed": true,
-	"historyList": true, "historyParses": true, "historyFacets": true, "historySections": true, "historyDelete": true,
-	"historyRename": true, "historyClear": true, "historyCreateSection": true, "historyDeleteSection": true,
-	"historyMove": true, "recordPanHistory": true, "recordPanParse": true, "checkPaths": true,
+	"historyList": true, "historyParses": true, "historyFacets": true, "historySections": true,
+	"historyRename": true, "historyCreateSection": true, "historyDeleteSection": true,
+	"historyMove": true, "recordPanParse": true, "checkPaths": true,
 	"commentCancel": true, "sniffStop": true, "closeShare": true, "accounts": true, "logout": true,
 	"listTasks": true, "pause": true, "resume": true, "pauseMany": true, "resumeMany": true,
 	"pauseAll": true, "resumeAll": true, "clearCompleted": true, "retryFailed": true,
@@ -539,11 +554,14 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return s.media.CancelTask(decodeMap(raw)["taskId"])
 
 	case "taskRemove":
+		s.removeMu.Lock()
+		defer s.removeMu.Unlock()
 		m := decodeMap(raw)
 		deletedFile, err := s.media.RemoveTask(
 			m["taskId"],
 			boolField(m, "deleteFile", false),
 			boolField(m, "removeHistory", true),
+			func() []fsutil.DownloadReference { return s.pan.Queue.DownloadReferences("") },
 		)
 		return map[string]any{"ok": err == nil, "deletedFile": deletedFile}, err
 
@@ -685,29 +703,50 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return s.hist.Sections(strField(decodeMap(raw), "kind")), nil
 
 	case "historyDelete":
+		s.removeMu.Lock()
+		defer s.removeMu.Unlock()
 		m := decodeMap(raw)
 		id := int64Field(m, "id")
 		isParse := boolField(m, "isParse", false)
-		delFile := boolField(m, "deleteFile", false)
 		deletedFile := false
-		if delFile && !isParse {
-			if row, ok := s.hist.GetByID(id, false); ok && (row.Filepath != "" || row.PackageDir != "") {
-				ct := sift.InferContentType(*row)
-				wholePkg := ct == "video" || ct == "audio" || ct == "gallery" || ct == "torrent"
-				var derr error
-				deletedFile, derr = fsutil.SafeDeleteDownload(
-					row.Filepath,
-					row.PackageDir,
-					s.settings.Get().DownloadDir,
-					wholePkg,
-					sift.TrashFile,
-				)
-				if derr != nil {
-					return nil, fmt.Errorf("删除本地文件失败：%w", derr)
+		panID := ""
+		if !isParse {
+			var err error
+			key, err := s.hist.DownloadKey(id)
+			if err != nil {
+				return nil, err
+			}
+			panID = panTaskID(key)
+			if boolField(m, "deleteFile", false) {
+				deleted, err := s.hist.DeleteDownloadFiles(id, s.settings.Get().DownloadDir, func(key string) []fsutil.DownloadReference {
+					refs := s.media.DownloadReferences(0, id)
+					return append(refs, s.pan.Queue.DownloadReferences(panTaskID(key))...)
+				})
+				deletedFile = len(deleted) > 0
+				if err != nil {
+					if deletedFile {
+						s.media.RecordRemovedHistoryOutputs(id, deleted)
+						if panID != "" {
+							s.pan.Queue.RecordRemovedOutputs(panID, deleted)
+						}
+					}
+					return nil, fmt.Errorf("删除本地文件失败：%w", err)
 				}
 			}
 		}
-		s.hist.Delete(id, isParse)
+		if err := s.hist.Delete(id, isParse); err != nil {
+			return nil, err
+		}
+		if !isParse {
+			s.media.ForgetCompletedHistory(id)
+			if panID != "" {
+				if task, err := s.pan.Queue.Get(panID); err == nil && task.Status == queue.StatusCompleted {
+					if err := s.pan.Queue.Remove(panID, false); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
 		return map[string]any{"ok": true, "deletedFile": deletedFile}, nil
 
 	case "historyRename":
@@ -715,10 +754,18 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		s.hist.Rename(int64Field(m, "id"), strField(m, "title"), boolField(m, "isParse", false))
 		return true, nil
 
-	case "historyClear":
-		m := decodeMap(raw)
-		s.hist.Clear(boolField(m, "isParse", false), strField(m, "kind"))
-		return true, nil
+	case "historyClearPreview", "historyClear":
+		var p struct {
+			Scope sift.HistoryScope `json:"scope"`
+			IDs   []int64           `json:"ids"`
+		}
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if method == "historyClearPreview" {
+			return s.hist.PreviewClear(p.Scope)
+		}
+		return s.hist.ClearConfirmed(p.Scope, p.IDs)
 
 	case "historyCreateSection":
 		m := decodeMap(raw)
@@ -742,8 +789,23 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return true, nil
 
 	case "recordPanHistory":
+		s.removeMu.Lock()
+		defer s.removeMu.Unlock()
+		var files struct {
+			OwnedFiles []string `json:"ownedFiles"`
+		}
+		if err := json.Unmarshal(raw, &files); err != nil {
+			return nil, err
+		}
 		m := decodeMap(raw)
 		vkey := strField(m, "vkey")
+		if id := panTaskID(vkey); id != "" {
+			task, err := s.pan.Queue.Get(id)
+			if err != nil || task.Status != queue.StatusCompleted {
+				return nil, errors.New("下载任务已移除或尚未完成")
+			}
+			files.OwnedFiles = task.OwnedFiles
+		}
 		if vkey == "" {
 			vkey = fmt.Sprintf("pan:%s:%s", strField(m, "platform"), strField(m, "title"))
 		}
@@ -751,7 +813,7 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 			vkey, strField(m, "title"), strField(m, "platform"), strField(m, "uploader"),
 			strField(m, "url"), strField(m, "quality"), strField(m, "filepath"), strField(m, "packageDir"),
 			int64Field(m, "size"), strField(m, "kind"), int(int64Field(m, "count")),
-			strField(m, "thumb"), strField(m, "contentType"),
+			strField(m, "thumb"), strField(m, "contentType"), files.OwnedFiles...,
 		)
 		return map[string]any{"id": id}, err
 
@@ -781,7 +843,13 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		rt := sift.FindJSRuntime()
 		ff, ffBundled := sift.FindBinaryEx("ffmpeg")
 		ffp, _ := sift.FindBinaryEx("ffprobe")
+		exe, _ := os.Executable()
 		return map[string]any{
+			"enginePath":    exe,
+			"ytDlpPath":     sift.FindBinary("yt-dlp"),
+			"ffmpegPath":    ff,
+			"ffprobePath":   ffp,
+			"quickjsPath":   sift.FindBinary("qjs"),
 			"supported":     true,
 			"version":       rt.Label,
 			"bundled":       rt.Bundled,
@@ -946,22 +1014,24 @@ func (s *server) dispatchPan(ctx context.Context, method string, raw json.RawMes
 	case "resumeMany":
 		return nil, each(p.IDs, q.Resume)
 	case "removeMany":
-		removeHist := p.RemoveHistory == nil || *p.RemoveHistory
-		return nil, each(p.IDs, func(id string) error {
-			var fp string
-			if removeHist {
-				if tv, err := q.Get(id); err == nil && tv.Status == queue.StatusCompleted {
-					fp = tv.FilePath
-				}
-			}
-			if err := q.Remove(id, p.DeleteFile); err != nil {
+		s.removeMu.Lock()
+		defer s.removeMu.Unlock()
+		removeHistory := p.RemoveHistory == nil || *p.RemoveHistory
+		deleted := false
+		err := each(p.IDs, func(id string) error {
+			task, _ := q.Get(id)
+			removed, err := q.RemoveWithResult(id, p.DeleteFile)
+			if err != nil {
 				return err
 			}
-			if removeHist && fp != "" {
-				s.hist.DeleteByFilepath(fp)
+			deleted = deleted || removed
+			if removeHistory && task.ID != "" {
+				return s.hist.DeleteDownloadKey(panHistoryKey(task))
 			}
 			return nil
 		})
+		return map[string]any{"deletedFile": deleted}, err
+
 	case "pauseAll":
 		q.PauseAll()
 		return nil, nil
@@ -1045,6 +1115,18 @@ func (s *server) dispatchPan(ctx context.Context, method string, raw json.RawMes
 		}
 	}
 	return nil, fmt.Errorf("未知的方法：%s", method)
+}
+
+func panHistoryKey(task queue.TaskView) string {
+	return "pan:" + task.Provider + ":" + task.ID
+}
+
+func panTaskID(key string) string {
+	parts := strings.SplitN(key, ":", 3)
+	if len(parts) == 3 && parts[0] == "pan" {
+		return parts[2]
+	}
+	return ""
 }
 
 func each(ids []string, fn func(string) error) error {

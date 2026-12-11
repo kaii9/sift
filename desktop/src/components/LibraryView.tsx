@@ -414,27 +414,29 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           </button>
                         </form>
                       ) : (
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className="shrink-0 rounded-md px-1.5 py-0.5 text-[0.6875rem] font-medium"
-                            style={{ background: 'var(--bg-subtle-hover)', color: 'var(--text-secondary)' }}
-                          >
-                            {tPlatform(row.sourceLabel || row.platform || '未知')}
-                          </span>
-                          <ContentTypeBadge type={ctype} />
+                        <div className="flex min-w-0 flex-col gap-1">
                           <TitleTooltip
                             text={row.title}
                             className="truncate text-[0.875rem] font-medium"
                             style={{ color: 'var(--text-primary)' }}
                           />
-                          {(row.quality || row.info) && (
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span
-                              className="hidden shrink-0 rounded px-1.5 py-0.5 text-[0.6875rem] sm:inline"
-                              style={{ background: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
+                              className="shrink-0 rounded-md px-1.5 py-0.5 text-[0.6875rem] font-medium"
+                              style={{ background: 'var(--bg-subtle-hover)', color: 'var(--text-secondary)' }}
                             >
-                              {row.quality || row.info}
+                              {tPlatform(row.sourceLabel || row.platform || '未知')}
                             </span>
-                          )}
+                            <ContentTypeBadge type={ctype} />
+                            {(row.quality || row.info) && (
+                              <span
+                                className="hidden shrink-0 rounded px-1.5 py-0.5 text-[0.6875rem] sm:inline"
+                                style={{ background: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
+                              >
+                                {row.quality || row.info}
+                              </span>
+                            )}
+                          </div>
                         </div>
                       )}
 

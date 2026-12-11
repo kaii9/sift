@@ -132,6 +132,7 @@ export interface MediaTask {
   id: string;
   numericId: number;
   engine: 'media';
+  rev?: number;
   title: string;
   platform: string;
   uploader: string;
@@ -167,6 +168,7 @@ export interface MediaTask {
 
 export interface PanTask {
   id: string;
+  ownedFiles?: string[];
   provider: string;
   name: string;
   size: number;

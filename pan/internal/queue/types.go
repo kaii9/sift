@@ -66,6 +66,7 @@ type Task struct {
 	NameFixed   bool            `json:"nameFixed,omitempty"`
 	SaveDir     string          `json:"saveDir"`
 	PackageDir  string          `json:"packageDir,omitempty"`
+	OwnedFiles  []string        `json:"ownedFiles"`
 	SourceKind  string          `json:"sourceKind,omitempty"`
 	FilePath    string          `json:"filePath,omitempty"`
 	Size        int64           `json:"size"`
@@ -85,27 +86,28 @@ type Task struct {
 
 // TaskView 是给界面显示的任务信息。
 type TaskView struct {
-	ID         string `json:"id"`
-	Provider   string `json:"provider"`
-	Name       string `json:"name"`
-	SaveDir    string `json:"saveDir"`
-	PackageDir string `json:"packageDir,omitempty"`
-	SourceKind string `json:"sourceKind,omitempty"`
-	FilePath   string `json:"filePath"`
-	FileExists bool   `json:"fileExists"`
-	Size       int64  `json:"size"`       // 小于 0 表示未知
-	Downloaded int64  `json:"downloaded"` // 已下载字节
-	Status     Status `json:"status"`
-	Phase      string `json:"phase"` // 当前阶段的文字说明
-	Error      string `json:"error"`
-	Speed      int64  `json:"speed"` // 字节/秒
-	ETA        int64  `json:"eta"`   // 剩余秒数，-1 表示未知
-	Conns      int    `json:"conns"` // 正在传输的连接数
-	CreatedAt  int64  `json:"createdAt"`
-	FinishedAt int64  `json:"finishedAt"`
-	RetryAt    int64  `json:"retryAt"`         // 自动重试的时间（毫秒时间戳），0 表示不会自动重试
-	Verified   string `json:"verified"`        // 校验通过时的校验方式（如 “MD5”），空表示没有校验
-	Files      int    `json:"files,omitempty"` // 任务里的文件数（BT 种子），0 表示一个文件
+	ID         string   `json:"id"`
+	Provider   string   `json:"provider"`
+	Name       string   `json:"name"`
+	SaveDir    string   `json:"saveDir"`
+	PackageDir string   `json:"packageDir,omitempty"`
+	OwnedFiles []string `json:"ownedFiles,omitempty"`
+	SourceKind string   `json:"sourceKind,omitempty"`
+	FilePath   string   `json:"filePath"`
+	FileExists bool     `json:"fileExists"`
+	Size       int64    `json:"size"`       // 小于 0 表示未知
+	Downloaded int64    `json:"downloaded"` // 已下载字节
+	Status     Status   `json:"status"`
+	Phase      string   `json:"phase"` // 当前阶段的文字说明
+	Error      string   `json:"error"`
+	Speed      int64    `json:"speed"` // 字节/秒
+	ETA        int64    `json:"eta"`   // 剩余秒数，-1 表示未知
+	Conns      int      `json:"conns"` // 正在传输的连接数
+	CreatedAt  int64    `json:"createdAt"`
+	FinishedAt int64    `json:"finishedAt"`
+	RetryAt    int64    `json:"retryAt"`         // 自动重试的时间（毫秒时间戳），0 表示不会自动重试
+	Verified   string   `json:"verified"`        // 校验通过时的校验方式（如 “MD5”），空表示没有校验
+	Files      int      `json:"files,omitempty"` // 任务里的文件数（BT 种子），0 表示一个文件
 }
 
 // ProgressItem 是一个运行中任务的实时进度。

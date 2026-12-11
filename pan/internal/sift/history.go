@@ -2,6 +2,7 @@ package sift
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const historySchema = 8
+const historySchema = 9
 
 type HistoryRow struct {
 	ID          int64   `json:"id"`
@@ -95,7 +96,7 @@ var platformKeys = map[string]string{
 	"123云盘": "pan123", "Mega": "mega", "Telegram": "telegram", "BT 种子": "torrent",
 }
 
-// History manages SQLite history.db (Schema v7, WAL mode, 100% compatible with existing DBs).
+// History manages SQLite history.db (Schema v9, WAL mode, 100% compatible with existing DBs).
 type History struct {
 	mu     sync.Mutex
 	db     *sql.DB
@@ -167,6 +168,9 @@ func (h *History) init() error {
 	h.ensureColumn("downloads", "thumb", "TEXT DEFAULT ''")
 	h.ensureColumn("downloads", "content_type", "TEXT DEFAULT ''")
 	h.ensureColumn("downloads", "package_dir", "TEXT DEFAULT ''")
+	if err := h.ensureColumn("downloads", "owned_files", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	h.ensureColumn("sections", "kind", "TEXT DEFAULT 'video'")
 	h.ensureColumn("sections", "hidden", "INTEGER DEFAULT 0")
 	h.ensureColumn("parses", "thumb", "TEXT DEFAULT ''")
@@ -195,14 +199,14 @@ func (h *History) init() error {
 			)
 		}
 	}
-	_, _ = h.db.Exec(fmt.Sprintf("PRAGMA user_version=%d", historySchema))
-	return nil
+	_, err := h.db.Exec(fmt.Sprintf("PRAGMA user_version=%d", historySchema))
+	return err
 }
 
-func (h *History) ensureColumn(table, col, colDef string) {
+func (h *History) ensureColumn(table, col, colDef string) error {
 	rows, err := h.db.Query(fmt.Sprintf("PRAGMA table_info(%s)", table))
 	if err != nil {
-		return
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -212,10 +216,17 @@ func (h *History) ensureColumn(table, col, colDef string) {
 		var dflt sql.NullString
 		var pk int
 		if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && name == col {
-			return
+			return nil
 		}
 	}
-	_, _ = h.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, col, colDef))
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	_, err = h.db.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, col, colDef))
+	return err
 }
 
 func likeArg(s string) string {
@@ -239,7 +250,7 @@ func (h *History) AddRecord(vkey, title, platform, uploader, url, quality, filep
 	return h.AddRecordWithPackage(vkey, title, platform, uploader, url, quality, filepathStr, "", size, kind, count, thumb, contentType)
 }
 
-func (h *History) AddRecordWithPackage(vkey, title, platform, uploader, url, quality, filepathStr, packageDir string, size int64, kind string, count int, thumb, contentType string) (int64, error) {
+func (h *History) AddRecordWithPackage(vkey, title, platform, uploader, url, quality, filepathStr, packageDir string, size int64, kind string, count int, thumb, contentType string, ownedFiles ...string) (int64, error) {
 	if kind == "" {
 		kind = "video"
 	}
@@ -262,17 +273,32 @@ func (h *History) AddRecordWithPackage(vkey, title, platform, uploader, url, qua
 		secArg = *ps
 	}
 
-	_, _ = h.db.Exec("DELETE FROM downloads WHERE vkey=? AND quality=?", vkey, quality)
-	res, err := h.db.Exec(
-		`INSERT INTO downloads (vkey, title, platform, uploader, url, quality, filepath, package_dir, size, ts, section_id, custom_title, kind, count, thumb, content_type)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	files, err := json.Marshal(ownedFiles)
+	if err != nil {
+		return 0, err
+	}
+	tx, err := h.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM downloads WHERE vkey=? AND quality=? AND filepath=?", vkey, quality, filepathStr); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(
+		`INSERT INTO downloads (vkey, title, platform, uploader, url, quality, filepath, package_dir, size, ts, section_id, custom_title, kind, count, thumb, content_type, owned_files)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		vkey, title, platform, uploader, url, quality, filepathStr, packageDir, size, float64(time.Now().UnixNano())/1e9,
-		secArg, customArg, kind, count, thumb, contentType,
+		secArg, customArg, kind, count, thumb, contentType, string(files),
 	)
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
 }
 
 func (h *History) AddParse(kind, pkey, title, platform, uploader, url, info string, count int, size int64, thumb, contentType string) (int64, error) {
@@ -350,6 +376,42 @@ func (h *History) RecentFiltered(search string, limit int, section *int64, kind,
 	sourceNorm := strings.ToLower(strings.TrimSpace(source))
 	needsPostFilter := kindNorm == "cloud" || kindNorm == "bttg" || kindNorm == "video" || (sourceNorm != "" && sourceNorm != "all")
 
+	h.mu.Lock()
+	raw, err := h.downloadRows(search, section, kindNorm, limit, needsPostFilter)
+	h.mu.Unlock()
+	if err != nil {
+		return []HistoryRow{}
+	}
+
+	out := make([]HistoryRow, 0, min(len(raw), limit))
+	for i := range raw {
+		raw[i].ContentType = InferContentType(raw[i])
+		cat, sKey, sLabel := ClassifyRecord(raw[i])
+		raw[i].Category = cat
+		raw[i].SourceKey = sKey
+		raw[i].SourceLabel = sLabel
+
+		if !matchesHistoryRow(cat, sKey, kindNorm, sourceNorm) {
+			continue
+		}
+		if raw[i].Filepath != "" {
+			_, serr := os.Stat(raw[i].Filepath)
+			raw[i].Exists = serr == nil
+		}
+		if (raw[i].ContentType == "video" || raw[i].ContentType == "gallery") && h.thumbs != nil {
+			seed := firstNonEmpty(raw[i].Thumb, raw[i].URL, raw[i].Filepath)
+			raw[i].ThumbKey = ThumbKey(seed)
+			raw[i].ThumbData = h.thumbs.ReadCached(raw[i].ThumbKey)
+		}
+		out = append(out, raw[i])
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func (h *History) downloadRows(search string, section *int64, kindNorm string, limit int, needsPostFilter bool) ([]HistoryRow, error) {
 	q := `SELECT id, COALESCE(NULLIF(custom_title, ''), title, ''), COALESCE(platform,''), COALESCE(uploader,''),
 	      COALESCE(url,''), COALESCE(quality,''), COALESCE(filepath,''), COALESCE(package_dir,''), COALESCE(size,0), COALESCE(ts,0),
 	      section_id, COALESCE(title,''), COALESCE(kind,'video'), COALESCE(count,0), COALESCE(thumb,''), COALESCE(content_type,'')
@@ -382,18 +444,19 @@ func (h *History) RecentFiltered(search string, limit int, section *int64, kind,
 		args = append(args, limit)
 	}
 
-	h.mu.Lock()
 	rows, err := h.db.Query(q, args...)
 	if err != nil {
-		h.mu.Unlock()
-		return []HistoryRow{}
+		return nil, err
 	}
+	defer rows.Close()
 	raw := []HistoryRow{}
 	for rows.Next() {
 		var r HistoryRow
 		var sec sql.NullInt64
-		if rows.Scan(&r.ID, &r.Title, &r.Platform, &r.Uploader, &r.URL, &r.Quality, &r.Filepath, &r.PackageDir,
-			&r.Size, &r.TS, &sec, &r.OrigTitle, &r.Kind, &r.Count, &r.Thumb, &r.ContentType) == nil {
+		if err := rows.Scan(&r.ID, &r.Title, &r.Platform, &r.Uploader, &r.URL, &r.Quality, &r.Filepath, &r.PackageDir,
+			&r.Size, &r.TS, &sec, &r.OrigTitle, &r.Kind, &r.Count, &r.Thumb, &r.ContentType); err != nil {
+			return nil, err
+		} else {
 			if sec.Valid {
 				v := sec.Int64
 				r.SectionID = &v
@@ -401,38 +464,8 @@ func (h *History) RecentFiltered(search string, limit int, section *int64, kind,
 			raw = append(raw, r)
 		}
 	}
-	_ = rows.Close()
-	h.mu.Unlock()
+	return raw, rows.Err()
 
-	out := make([]HistoryRow, 0, min(len(raw), limit))
-	for i := range raw {
-		raw[i].ContentType = InferContentType(raw[i])
-		cat, sKey, sLabel := ClassifyRecord(raw[i])
-		raw[i].Category = cat
-		raw[i].SourceKey = sKey
-		raw[i].SourceLabel = sLabel
-
-		if !matchCategoryFilter(cat, kindNorm) {
-			continue
-		}
-		if sourceNorm != "" && sourceNorm != "all" && !matchSourceFilter(sKey, sourceNorm) {
-			continue
-		}
-		if raw[i].Filepath != "" {
-			_, serr := os.Stat(raw[i].Filepath)
-			raw[i].Exists = serr == nil
-		}
-		if (raw[i].ContentType == "video" || raw[i].ContentType == "gallery") && h.thumbs != nil {
-			seed := firstNonEmpty(raw[i].Thumb, raw[i].URL, raw[i].Filepath)
-			raw[i].ThumbKey = ThumbKey(seed)
-			raw[i].ThumbData = h.thumbs.ReadCached(raw[i].ThumbKey)
-		}
-		out = append(out, raw[i])
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
 }
 
 func (h *History) Parses(search string, limit int, kind string, section *int64) []HistoryRow {
@@ -447,6 +480,38 @@ func (h *History) ParsesFiltered(search string, limit int, kind string, section 
 	sourceNorm := strings.ToLower(strings.TrimSpace(source))
 	needsPostFilter := kindNorm != "" && kindNorm != "all" || (sourceNorm != "" && sourceNorm != "all")
 
+	h.mu.Lock()
+	raw, err := h.parseRows(search, section, kindNorm, limit, needsPostFilter)
+	h.mu.Unlock()
+	if err != nil {
+		return []HistoryRow{}
+	}
+
+	out := make([]HistoryRow, 0, min(len(raw), limit))
+	for i := range raw {
+		raw[i].ContentType = InferContentType(raw[i])
+		cat, sKey, sLabel := ClassifyRecord(raw[i])
+		raw[i].Category = cat
+		raw[i].SourceKey = sKey
+		raw[i].SourceLabel = sLabel
+
+		if !matchesHistoryRow(cat, sKey, kindNorm, sourceNorm) {
+			continue
+		}
+		if (raw[i].ContentType == "video" || raw[i].ContentType == "gallery") && h.thumbs != nil {
+			seed := firstNonEmpty(raw[i].Thumb, raw[i].URL)
+			raw[i].ThumbKey = ThumbKey(seed)
+			raw[i].ThumbData = h.thumbs.ReadCached(raw[i].ThumbKey)
+		}
+		out = append(out, raw[i])
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func (h *History) parseRows(search string, section *int64, kindNorm string, limit int, needsPostFilter bool) ([]HistoryRow, error) {
 	q := `SELECT id, COALESCE(kind,'video'), COALESCE(pkey,''), COALESCE(NULLIF(custom_title,''), title, ''),
 	      COALESCE(title,''), COALESCE(platform,''), COALESCE(uploader,''), COALESCE(url,''), COALESCE(info,''),
 	      COALESCE(count,0), COALESCE(size,0), COALESCE(ts,0), section_id, COALESCE(thumb,''), COALESCE(content_type,'')
@@ -475,18 +540,19 @@ func (h *History) ParsesFiltered(search string, limit int, kind string, section 
 		args = append(args, limit)
 	}
 
-	h.mu.Lock()
 	rows, err := h.db.Query(q, args...)
 	if err != nil {
-		h.mu.Unlock()
-		return []HistoryRow{}
+		return nil, err
 	}
+	defer rows.Close()
 	raw := []HistoryRow{}
 	for rows.Next() {
 		var r HistoryRow
 		var sec sql.NullInt64
-		if rows.Scan(&r.ID, &r.Kind, &r.PKey, &r.Title, &r.OrigTitle, &r.Platform, &r.Uploader, &r.URL, &r.Info,
-			&r.Count, &r.Size, &r.TS, &sec, &r.Thumb, &r.ContentType) == nil {
+		if err := rows.Scan(&r.ID, &r.Kind, &r.PKey, &r.Title, &r.OrigTitle, &r.Platform, &r.Uploader, &r.URL, &r.Info,
+			&r.Count, &r.Size, &r.TS, &sec, &r.Thumb, &r.ContentType); err != nil {
+			return nil, err
+		} else {
 			if sec.Valid {
 				v := sec.Int64
 				r.SectionID = &v
@@ -494,34 +560,8 @@ func (h *History) ParsesFiltered(search string, limit int, kind string, section 
 			raw = append(raw, r)
 		}
 	}
-	_ = rows.Close()
-	h.mu.Unlock()
+	return raw, rows.Err()
 
-	out := make([]HistoryRow, 0, min(len(raw), limit))
-	for i := range raw {
-		raw[i].ContentType = InferContentType(raw[i])
-		cat, sKey, sLabel := ClassifyRecord(raw[i])
-		raw[i].Category = cat
-		raw[i].SourceKey = sKey
-		raw[i].SourceLabel = sLabel
-
-		if !matchCategoryFilter(cat, kindNorm) {
-			continue
-		}
-		if sourceNorm != "" && sourceNorm != "all" && !matchSourceFilter(sKey, sourceNorm) {
-			continue
-		}
-		if (raw[i].ContentType == "video" || raw[i].ContentType == "gallery") && h.thumbs != nil {
-			seed := firstNonEmpty(raw[i].Thumb, raw[i].URL)
-			raw[i].ThumbKey = ThumbKey(seed)
-			raw[i].ThumbData = h.thumbs.ReadCached(raw[i].ThumbKey)
-		}
-		out = append(out, raw[i])
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
 }
 
 func (h *History) Facets(isParse bool) HistoryFacets {
@@ -662,14 +702,15 @@ func (h *History) Sections(kind string) []HistorySection {
 	return out
 }
 
-func (h *History) Delete(id int64, isParse bool) {
+func (h *History) Delete(id int64, isParse bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if isParse {
-		_, _ = h.db.Exec("DELETE FROM parses WHERE id=?", id)
-	} else {
-		_, _ = h.db.Exec("DELETE FROM downloads WHERE id=?", id)
+		_, err := h.db.Exec("DELETE FROM parses WHERE id=?", id)
+		return err
 	}
+	_, err := h.db.Exec("DELETE FROM downloads WHERE id=?", id)
+	return err
 }
 
 func (h *History) Rename(id int64, title string, isParse bool) {
@@ -700,20 +741,6 @@ func (h *History) UpdateThumb(id int64, thumb string, isParse bool) {
 		_, _ = h.db.Exec("UPDATE parses SET thumb=? WHERE id=?", thumb, id)
 	} else {
 		_, _ = h.db.Exec("UPDATE downloads SET thumb=? WHERE id=?", thumb, id)
-	}
-}
-
-func (h *History) Clear(isParse bool, kind string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if isParse {
-		if kind != "" {
-			_, _ = h.db.Exec("DELETE FROM parses WHERE kind=?", kind)
-		} else {
-			_, _ = h.db.Exec("DELETE FROM parses")
-		}
-	} else {
-		_, _ = h.db.Exec("DELETE FROM downloads")
 	}
 }
 

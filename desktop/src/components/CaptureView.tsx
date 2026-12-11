@@ -61,6 +61,7 @@ interface CaptureViewProps {
   input: string;
   onInputChange: (val: string) => void;
   onSubmit: (rawText?: string) => void;
+  batchSummary?: React.ReactNode;
   parsing: boolean;
   pending: PendingParse[];
   videos: ParsedVideo[];
@@ -130,6 +131,7 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
   input,
   onInputChange,
   onSubmit,
+  batchSummary,
   parsing,
   pending,
   videos,
@@ -567,6 +569,8 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
               </motion.div>
             )}
           </AnimatePresence>
+
+          {batchSummary}
 
           {/* Lower Stage: Parse Results take precedence; otherwise show Recent Tasks */}
           {hasContent ? (

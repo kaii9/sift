@@ -1,0 +1,10 @@
+{
+  "bundle": {
+    "resources": {
+      "../../pan/bin/sift-engine.exe": "sift-engine.exe",
+      "../../pan/bin/yt-dlp/": "yt-dlp/",
+      "../../pan/bin/ffmpeg/": "ffmpeg/",
+      "../../pan/bin/qjs.exe": "qjs.exe"
+    }
+  }
+}

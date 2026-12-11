@@ -3,10 +3,8 @@
 package sift
 
 import (
-	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 )
 
@@ -35,29 +33,24 @@ func OpenURL(u string) error {
 }
 
 func TrashFile(p string) error {
-	if p == "" {
+	if _, err := os.Stat("/usr/bin/trash"); err == nil {
+		output, err := exec.Command("/usr/bin/trash", "-s", p).CombinedOutput()
+		if err != nil {
+			return trashCommandError(output, err)
+		}
 		return nil
 	}
-	home, err := os.UserHomeDir()
+	const script = `ObjC.import("Foundation");
+function run(argv) {
+	const url = $.NSURL.fileURLWithPath(argv[0]);
+	const error = Ref();
+	if (!$.NSFileManager.defaultManager.trashItemAtURLResultingItemURLError(url, null, error)) {
+		throw Error(ObjC.unwrap(error[0].localizedDescription));
+	}
+}`
+	output, err := exec.Command("/usr/bin/osascript", "-l", "JavaScript", "-e", script, p).CombinedOutput()
 	if err != nil {
-		return os.RemoveAll(p)
-	}
-	trash := filepath.Join(home, ".Trash")
-	base := filepath.Base(p)
-	dst := filepath.Join(trash, base)
-	if _, err := os.Stat(dst); err == nil {
-		ext := filepath.Ext(base)
-		stem := strings.TrimSuffix(base, ext)
-		for i := 1; i < 1000; i++ {
-			cand := filepath.Join(trash, fmt.Sprintf("%s %d%s", stem, i, ext))
-			if _, err := os.Stat(cand); os.IsNotExist(err) {
-				dst = cand
-				break
-			}
-		}
-	}
-	if err := os.Rename(p, dst); err != nil {
-		return os.RemoveAll(p)
+		return trashCommandError(output, err)
 	}
 	return nil
 }

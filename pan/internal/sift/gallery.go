@@ -442,9 +442,11 @@ func (m *MediaEngine) runGalleryTask(t *MediaTask) {
 
 			step := doneSteps.Add(1)
 			m.mu.Lock()
+			t.OwnedFiles = append(t.OwnedFiles, dest)
 			t.Downloaded = totalBytes.Load()
 			t.Progress = math.Min(0.95, float64(step)/float64(totalSteps))
 			t.Stage = fmt.Sprintf("下载图片 %d/%d", min(int(step), len(images)), len(images))
+			t.Rev++
 			m.mu.Unlock()
 			m.emitTask(t, false)
 
@@ -459,11 +461,16 @@ func (m *MediaEngine) runGalleryTask(t *MediaTask) {
 					} else {
 						ei.LiveRel = lName
 					}
+					m.mu.Lock()
+					t.OwnedFiles = append(t.OwnedFiles, lDest)
+					t.Rev++
+					m.mu.Unlock()
 				}
 				step2 := doneSteps.Add(1)
 				m.mu.Lock()
 				t.Downloaded = totalBytes.Load()
 				t.Progress = math.Min(0.95, float64(step2)/float64(totalSteps))
+				t.Rev++
 				m.mu.Unlock()
 				m.emitTask(t, false)
 			}
@@ -503,6 +510,7 @@ func (m *MediaEngine) runGalleryTask(t *MediaTask) {
 	if wantShot && m.browser != nil {
 		m.mu.Lock()
 		t.Stage = "正在截取原网页高清截图…"
+		t.Rev++
 		m.mu.Unlock()
 		m.emitTask(t, true)
 
@@ -510,6 +518,10 @@ func (m *MediaEngine) runGalleryTask(t *MediaTask) {
 		shotURL := firstNonEmpty(t.postMeta.WebpageURL, t.URL)
 		if serr := m.browser.CapturePageScreenshot(ctx, shotURL, shotPath, cookies); serr == nil {
 			screenshotRel = "screenshot.png"
+			m.mu.Lock()
+			t.OwnedFiles = append(t.OwnedFiles, shotPath)
+			t.Rev++
+			m.mu.Unlock()
 			if st, statErr := os.Stat(shotPath); statErr == nil {
 				totalBytes.Add(st.Size())
 			}
@@ -520,6 +532,7 @@ func (m *MediaEngine) runGalleryTask(t *MediaTask) {
 		m.mu.Lock()
 		t.Downloaded = totalBytes.Load()
 		t.Progress = math.Min(0.97, float64(step)/float64(totalSteps))
+		t.Rev++
 		m.mu.Unlock()
 		m.emitTask(t, false)
 	}
@@ -533,6 +546,7 @@ func (m *MediaEngine) runGalleryTask(t *MediaTask) {
 	if wantMD {
 		m.mu.Lock()
 		t.Stage = "正在生成 Markdown 文档…"
+		t.Rev++
 		m.mu.Unlock()
 		m.emitTask(t, true)
 
@@ -627,7 +641,12 @@ func (m *MediaEngine) runDirectStreamTask(t *MediaTask, st DirectStream) {
 	if t.SaveCover && t.Thumbnail != "" {
 		cExt := imageExtFromURL(t.Thumbnail, "jpg")
 		cDest := filepath.Join(t.PackageDir, baseName+"_封面."+cExt)
-		_, _ = downloadWithFallback(ctx, NewHTTPClient(s.Proxy, 20*time.Second), []string{t.Thumbnail}, cDest, st.Headers, cookies)
+		if _, err := downloadWithFallback(ctx, NewHTTPClient(s.Proxy, 20*time.Second), []string{t.Thumbnail}, cDest, st.Headers, cookies); err == nil {
+			m.mu.Lock()
+			t.OwnedFiles = append(t.OwnedFiles, cDest)
+			t.Rev++
+			m.mu.Unlock()
+		}
 	}
 
 	var fsize int64
@@ -724,6 +743,7 @@ func (m *MediaEngine) streamToFile(ctx context.Context, client *http.Client, raw
 					t.ETA = &eta
 				}
 				t.Stage = "下载中"
+				t.Rev++
 				m.mu.Unlock()
 				m.emitTask(t, false)
 				lastTime = now
@@ -751,6 +771,7 @@ func (m *MediaEngine) checkTaskStopped(t *MediaTask) bool {
 		t.Speed = 0
 		t.ETA = nil
 		t.Stage = "已暂停"
+		t.Rev++
 		m.mu.Unlock()
 		m.emitTask(t, true)
 		return true
@@ -762,6 +783,7 @@ func (m *MediaEngine) checkTaskStopped(t *MediaTask) bool {
 		t.Speed = 0
 		t.ETA = nil
 		t.Stage = "已取消"
+		t.Rev++
 		m.mu.Unlock()
 		m.emitTask(t, true)
 		return true
@@ -783,21 +805,23 @@ func (m *MediaEngine) finishMediaTask(t *MediaTask, finalPath string, fsize int6
 		t.Total = fsize
 		t.Downloaded = fsize
 	}
-	cp := *t
+	cp := snapshotTaskLocked(t)
+	t.Rev++
 	m.mu.Unlock()
 
 	recID, _ := m.hist.AddRecordWithPackage(
 		cp.vkey, cp.Title, cp.Platform, cp.Uploader, cp.URL, cp.Quality, cp.Filepath, cp.PackageDir,
-		cp.Total, "video", count, cp.Thumbnail, ctype,
+		cp.Total, "video", count, cp.Thumbnail, ctype, mediaOwnedFiles(cp)...,
 	)
 	if recID > 0 {
 		m.mu.Lock()
 		t.HistoryID = recID
 		cp.HistoryID = recID
+		t.Rev++
 		m.mu.Unlock()
 	}
 
-	m.emitTask(&cp, true)
+	m.emitTask(t, true)
 
 	allDone := m.activeCount() == 0
 	m.emit("taskDone", map[string]any{"task": &cp, "allDone": allDone})

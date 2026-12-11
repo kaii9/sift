@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -146,24 +147,29 @@ type MediaTask struct {
 	SaveDanmaku bool      `json:"saveDanmaku"`
 	Section     []float64 `json:"section"`
 	Extras      []string  `json:"extras"`
+	OwnedFiles  []string  `json:"ownedFiles,omitempty"`
+	Rev         int64     `json:"rev"`
 	BurnedPath  string    `json:"burnedPath"`
 
 	// Internal execution fields
-	vkey          string
-	option        QualityOption
-	precise       bool
-	overwrite     bool
-	cloudUpload   bool
-	extraHeaders  map[string]string
-	extraCookies  []NetscapeCookie
-	biliCID       int64
-	postMeta      PostMeta
-	galleryImages []GalleryImage
-	nativeStreams []DirectStream
-	nativeBGM     *DirectStream
-	cancelFn      context.CancelFunc
-	stopReason    string // "pause" | "cancel"
-	lastEmit      time.Time
+	vkey           string
+	option         QualityOption
+	precise        bool
+	overwrite      bool
+	cloudUpload    bool
+	extraHeaders   map[string]string
+	extraCookies   []NetscapeCookie
+	biliCID        int64
+	postMeta       PostMeta
+	galleryImages  []GalleryImage
+	nativeStreams  []DirectStream
+	nativeBGM      *DirectStream
+	cancelFn       context.CancelFunc
+	doneCh         chan struct{}
+	removing       bool
+	removedOutputs []string
+	stopReason     string // "pause" | "cancel"
+	lastEmit       time.Time
 }
 
 var statusTextMap = map[string]string{
@@ -1127,9 +1133,26 @@ func (m *MediaEngine) AddDownload(req DownloadRequest) (*MediaTask, error) {
 	case opt.Kind == "gallery" || video.IsGallery:
 		kindLabel = "图文"
 	}
-	pkgDir := filepath.Join(outDir, fsutil.BuildPackageDirName(firstNonEmpty(video.Platform, "媒体"), kindLabel, video.Title))
-	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+	outDir, err := filepath.Abs(outDir)
+	if err != nil {
 		return nil, err
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, err
+	}
+	base := fsutil.BuildPackageDirName(firstNonEmpty(video.Platform, "媒体"), kindLabel, video.Title)
+	var pkgDir string
+	for i := 1; ; i++ {
+		name := base
+		if i > 1 {
+			name = fmt.Sprintf("%s (%d)", base, i)
+		}
+		pkgDir = filepath.Join(outDir, name)
+		if err := os.Mkdir(pkgDir, 0o755); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
 	}
 
 	saveCover := s.SaveCover
@@ -1172,6 +1195,7 @@ func (m *MediaEngine) AddDownload(req DownloadRequest) (*MediaTask, error) {
 		OptionLabel:   opt.Label,
 		Kind:          opt.Kind,
 		Status:        "queued",
+		Rev:           1,
 		StatusText:    statusTextMap["queued"],
 		Total:         opt.Size,
 		OutDir:        pkgDir,
@@ -1199,11 +1223,11 @@ func (m *MediaEngine) AddDownload(req DownloadRequest) (*MediaTask, error) {
 	m.mu.Lock()
 	m.tasks[numID] = task
 	m.taskOrder = append([]int64{numID}, m.taskOrder...)
+	snapshot := snapshotTaskLocked(task)
+	m.startTaskLocked(task)
 	m.mu.Unlock()
-
-	m.emitTask(task, true)
-	go m.runTask(task)
-	return task, nil
+	m.emit("taskUpdate", map[string]any{"task": &snapshot})
+	return &snapshot, nil
 }
 
 func fmtSecTag(sec float64) string {
@@ -1222,7 +1246,7 @@ func (m *MediaEngine) ListTasks() []*MediaTask {
 	out := make([]*MediaTask, 0, len(m.taskOrder))
 	for _, id := range m.taskOrder {
 		if t := m.tasks[id]; t != nil {
-			cp := *t
+			cp := snapshotTaskLocked(t)
 			out = append(out, &cp)
 		}
 	}
@@ -1263,18 +1287,23 @@ func (m *MediaEngine) PauseTask(rawID any) (*MediaTask, error) {
 		m.mu.Unlock()
 		return nil, errors.New("任务不存在")
 	}
+	if t.removing {
+		m.mu.Unlock()
+		return nil, errors.New("任务正在删除")
+	}
 	t.stopReason = "pause"
 	cancel := t.cancelFn
 	if t.Status == "queued" {
 		t.Status = "paused"
 		t.StatusText = statusTextMap["paused"]
 	}
-	cp := *t
+	t.Rev++
+	cp := snapshotTaskLocked(t)
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	m.emitTask(&cp, true)
+	m.emit("taskUpdate", map[string]any{"task": &cp})
 	return &cp, nil
 }
 
@@ -1289,18 +1318,23 @@ func (m *MediaEngine) CancelTask(rawID any) (*MediaTask, error) {
 		m.mu.Unlock()
 		return nil, errors.New("任务不存在")
 	}
+	if t.removing {
+		m.mu.Unlock()
+		return nil, errors.New("任务正在删除")
+	}
 	t.stopReason = "cancel"
 	cancel := t.cancelFn
-	if t.Status == "queued" {
+	if t.Status == "queued" || t.Status == "paused" || t.Status == "failed" {
 		t.Status = "canceled"
 		t.StatusText = statusTextMap["canceled"]
 	}
-	cp := *t
+	t.Rev++
+	cp := snapshotTaskLocked(t)
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	m.emitTask(&cp, true)
+	m.emit("taskUpdate", map[string]any{"task": &cp})
 	return &cp, nil
 }
 
@@ -1315,8 +1349,18 @@ func (m *MediaEngine) ResumeTask(rawID any) (*MediaTask, error) {
 		m.mu.Unlock()
 		return nil, errors.New("任务不存在")
 	}
-	if t.Status == "running" || t.Status == "queued" || t.Status == "merging" {
-		cp := *t
+	if t.removing {
+		m.mu.Unlock()
+		return nil, errors.New("任务正在删除")
+	}
+	if t.doneCh != nil && (t.Status == "paused" || t.Status == "canceled" || t.Status == "failed") {
+		done := t.doneCh
+		m.mu.Unlock()
+		<-done
+		return m.ResumeTask(rawID)
+	}
+	if t.doneCh != nil || t.Status == "done" || t.Status == "exists" {
+		cp := snapshotTaskLocked(t)
 		m.mu.Unlock()
 		return &cp, nil
 	}
@@ -1324,14 +1368,15 @@ func (m *MediaEngine) ResumeTask(rawID any) (*MediaTask, error) {
 	t.Error = ""
 	t.Status = "queued"
 	t.StatusText = statusTextMap["queued"]
-	cp := *t
+	t.Rev++
+	cp := snapshotTaskLocked(t)
+	m.startTaskLocked(t)
 	m.mu.Unlock()
-	m.emitTask(&cp, true)
-	go m.runTask(t)
+	m.emit("taskUpdate", map[string]any{"task": &cp})
 	return &cp, nil
 }
 
-func (m *MediaEngine) RemoveTask(rawID any, deleteFile, removeHistory bool) (bool, error) {
+func (m *MediaEngine) RemoveTask(rawID any, deleteFile, removeHistory bool, otherReferences func() []fsutil.DownloadReference) (bool, error) {
 	id, err := m.parseTaskID(rawID)
 	if err != nil {
 		return false, err
@@ -1342,41 +1387,92 @@ func (m *MediaEngine) RemoveTask(rawID any, deleteFile, removeHistory bool) (boo
 		m.mu.Unlock()
 		return false, nil
 	}
-	t.stopReason = "cancel"
-	cancel := t.cancelFn
-	fp := t.Filepath
-	pkgDir := t.PackageDir
-	histID := t.HistoryID
-	isDone := t.Status == "done" || t.Status == "exists"
-	delete(m.tasks, id)
-	nextOrder := make([]int64, 0, len(m.taskOrder))
-	for _, oid := range m.taskOrder {
-		if oid != id {
-			nextOrder = append(nextOrder, oid)
-		}
+	if t.removing {
+		m.mu.Unlock()
+		return false, errors.New("任务正在删除")
 	}
-	m.taskOrder = nextOrder
+	t.removing = true
+	t.stopReason = "cancel"
+	cancel, done := t.cancelFn, t.doneCh
 	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		t.removing = false
+		m.mu.Unlock()
+	}()
 	if cancel != nil {
 		cancel()
 	}
+	if done != nil {
+		<-done
+	}
+
+	m.mu.Lock()
+	cp := snapshotTaskLocked(t)
+	m.mu.Unlock()
+
 	deletedFile := false
-	if deleteFile && (fp != "" || pkgDir != "") {
-		dlRoot := m.settings.Get().DownloadDir
-		var derr error
-		deletedFile, derr = fsutil.SafeDeleteDownload(fp, pkgDir, dlRoot, true, TrashFile)
-		if derr != nil {
-			return false, derr
+	if deleteFile {
+		var refs []fsutil.DownloadReference
+		if m.hist != nil {
+			var err error
+			refs, err = m.hist.DownloadReferences(cp.HistoryID, "")
+			if err != nil {
+				return false, err
+			}
+		}
+		refs = append(refs, m.DownloadReferences(id, 0)...)
+		if otherReferences != nil {
+			refs = append(refs, otherReferences()...)
+		}
+		files := mediaOwnedFiles(cp)
+		deleted, err := fsutil.RemoveOwnedFiles(cp.Filepath, cp.PackageDir, m.settings.Get().DownloadDir, files, refs, TrashFile)
+		deletedFile = len(deleted) > 0
+		if deletedFile {
+			m.mu.Lock()
+			t.removedOutputs = append(t.removedOutputs, deleted...)
+			m.mu.Unlock()
+		}
+		if err != nil {
+			if deletedFile && m.hist != nil {
+				err = errors.Join(err, m.hist.UpdateOwnedFiles(cp.HistoryID, fsutil.RemainingOwnedFiles(cp.Filepath, files, deleted)))
+			}
+			return deletedFile, err
 		}
 	}
-	if removeHistory && isDone && m.hist != nil {
-		if histID > 0 {
-			m.hist.Delete(histID, false)
-		} else if fp != "" {
-			m.hist.DeleteByFilepath(fp)
+	if removeHistory && cp.HistoryID > 0 && m.hist != nil {
+		if err := m.hist.Delete(cp.HistoryID, false); err != nil {
+			return deletedFile, err
 		}
 	}
+	m.mu.Lock()
+	delete(m.tasks, id)
+	m.taskOrder = slices.DeleteFunc(m.taskOrder, func(other int64) bool { return other == id })
+	m.mu.Unlock()
 	return deletedFile, nil
+}
+
+func (m *MediaEngine) RecordRemovedHistoryOutputs(historyID int64, deleted []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, task := range m.tasks {
+		if task.HistoryID == historyID {
+			task.removedOutputs = append(task.removedOutputs, deleted...)
+		}
+	}
+}
+
+func (m *MediaEngine) ForgetCompletedHistory(id int64) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.taskOrder = slices.DeleteFunc(m.taskOrder, func(taskID int64) bool {
+		task := m.tasks[taskID]
+		if task == nil || task.HistoryID != id || task.removing {
+			return false
+		}
+		delete(m.tasks, taskID)
+		return true
+	})
 }
 
 func (m *MediaEngine) ClearDoneTasks() int {
@@ -1386,7 +1482,7 @@ func (m *MediaEngine) ClearDoneTasks() int {
 	nextOrder := make([]int64, 0, len(m.taskOrder))
 	for _, id := range m.taskOrder {
 		t := m.tasks[id]
-		if t != nil && (t.Status == "done" || t.Status == "exists" || t.Status == "canceled") {
+		if t != nil && !t.removing && t.doneCh == nil && (t.Status == "done" || t.Status == "exists" || t.Status == "canceled") {
 			delete(m.tasks, id)
 			removed++
 		} else if t != nil {
@@ -1432,7 +1528,7 @@ func (m *MediaEngine) emitTask(t *MediaTask, force bool) {
 		return
 	}
 	t.lastEmit = now
-	cp := *t
+	cp := snapshotTaskLocked(t)
 	m.mu.Unlock()
 	m.emit("taskUpdate", map[string]any{"task": &cp})
 }
@@ -1449,6 +1545,60 @@ func buildOutTemplate(tpl, qualTag string) string {
 	default:
 		return fmt.Sprintf("%%(title).80s [%s].%%(ext)s", safeQ)
 	}
+}
+
+func snapshotTaskLocked(t *MediaTask) MediaTask {
+	cp := *t
+	cp.Section = slices.Clone(t.Section)
+	cp.Extras = slices.Clone(t.Extras)
+	cp.OwnedFiles = slices.Clone(t.OwnedFiles)
+	cp.removedOutputs = slices.Clone(t.removedOutputs)
+	if t.ETA != nil {
+		eta := *t.ETA
+		cp.ETA = &eta
+	}
+	return cp
+}
+
+func mediaOwnedFiles(t MediaTask) []string {
+	files := slices.Concat(t.OwnedFiles, t.Extras)
+	if t.Filepath != "" && t.Filepath != t.PackageDir {
+		files = append(files, t.Filepath)
+	}
+	if len(t.removedOutputs) > 0 {
+		return fsutil.RemainingOwnedFiles(t.Filepath, files, t.removedOutputs)
+	}
+	return files
+}
+
+func (m *MediaEngine) DownloadReferences(excludeTask, excludeHistory int64) []fsutil.DownloadReference {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var refs []fsutil.DownloadReference
+	for id, task := range m.tasks {
+		if id == excludeTask || (excludeHistory > 0 && task.HistoryID == excludeHistory) {
+			continue
+		}
+		ref := fsutil.DownloadReference{Files: mediaOwnedFiles(*task)}
+		if task.doneCh != nil {
+			ref.ActiveDir = task.PackageDir
+		}
+		refs = append(refs, ref)
+	}
+	return refs
+}
+
+func (m *MediaEngine) startTaskLocked(t *MediaTask) {
+	done := make(chan struct{})
+	t.doneCh = done
+	go func() {
+		m.runTask(t)
+		m.mu.Lock()
+		t.doneCh = nil
+		t.cancelFn = nil
+		close(done)
+		m.mu.Unlock()
+	}()
 }
 
 func (m *MediaEngine) runTask(t *MediaTask) {
@@ -1546,7 +1696,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 		args = append(args, "--no-js-runtimes", "--js-runtimes", rt.Flag)
 	}
 	if t.SaveCover {
-		args = append(args, "--write-thumbnail")
+		args = append(args, "--write-thumbnail", "-o", "thumbnail:"+filepath.Join(t.PackageDir, "Cover.%(ext)s"))
 	}
 	if s.EmbedCover && t.option.Kind != "gallery" {
 		args = append(args, "--embed-thumbnail")
@@ -1629,6 +1779,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 				t.StatusText = statusTextMap["running"]
 				t.Stage = prog.StageLabel()
 			}
+			t.Rev++
 			m.mu.Unlock()
 			m.emitTask(t, prog.Status == "finished")
 		} else if pp, ppStatus, ok := parseYtdlpPostprocessLine(line); ok {
@@ -1641,6 +1792,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 				t.Progress = 0.99
 			}
 			t.Stage = postprocessorStageLabel(pp, ppStatus)
+			t.Rev++
 			m.mu.Unlock()
 			m.emitTask(t, true)
 		} else if strings.HasPrefix(line, "SIFTPATH|") {
@@ -1652,12 +1804,27 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 			t.Speed = 0
 			t.ETA = nil
 			t.Stage = "正在合并音视频…"
+			t.Rev++
 			m.mu.Unlock()
 			m.emitTask(t, true)
 		}
 	}
 
 	waitErr := cmd.Wait()
+	m.mu.Lock()
+	if finalPath != "" {
+		t.OwnedFiles = append(t.OwnedFiles, finalPath)
+	}
+	if t.SaveCover {
+		for _, ext := range []string{"jpg", "jpeg", "webp", "png", "avif"} {
+			path := filepath.Join(t.PackageDir, "Cover."+ext)
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+				t.OwnedFiles = append(t.OwnedFiles, path)
+			}
+		}
+	}
+	t.Rev++
+	m.mu.Unlock()
 
 	m.mu.Lock()
 	stopReason := t.stopReason
@@ -1670,6 +1837,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 		t.Speed = 0
 		t.ETA = nil
 		t.Stage = "已暂停"
+		t.Rev++
 		m.mu.Unlock()
 		m.emitTask(t, true)
 		return
@@ -1681,6 +1849,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 		t.Speed = 0
 		t.ETA = nil
 		t.Stage = "已取消"
+		t.Rev++
 		m.mu.Unlock()
 		m.emitTask(t, true)
 		return
@@ -1693,6 +1862,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 		msg, needsLogin, _, _ := classifyYtdlpError(rawErr, t.URL, false)
 		m.mu.Lock()
 		t.NeedsLogin = needsLogin
+		t.Rev++
 		m.mu.Unlock()
 		m.failTask(t, msg, rawErr)
 		return
@@ -1704,6 +1874,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 		t.Status = "merging"
 		t.StatusText = statusTextMap["merging"]
 		t.Stage = "正在获取字幕…"
+		t.Rev++
 		m.mu.Unlock()
 		m.emitTask(t, true)
 
@@ -1711,6 +1882,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 		if len(savedSubs) > 0 {
 			m.mu.Lock()
 			t.Extras = append(t.Extras, savedSubs...)
+			t.Rev++
 			m.mu.Unlock()
 		} else if rateLimited {
 			m.emit("log", map[string]any{
@@ -1725,6 +1897,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 		if assPath, err := m.bili.SaveDanmakuASS(ctx, t.URL, t.biliCID, finalPath, s.Proxy); err == nil && assPath != "" {
 			m.mu.Lock()
 			t.Extras = append(t.Extras, assPath)
+			t.Rev++
 			m.mu.Unlock()
 
 			if s.BurnDanmaku && t.Kind == "video" {
@@ -1734,6 +1907,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 				t.Speed = 0
 				t.ETA = nil
 				t.Stage = "正在烧录弹幕…"
+				t.Rev++
 				m.mu.Unlock()
 				m.emitTask(t, true)
 
@@ -1749,6 +1923,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 					func(pct int) {
 						m.mu.Lock()
 						t.Stage = fmt.Sprintf("正在烧录弹幕 (%d%%)…", pct)
+						t.Rev++
 						m.mu.Unlock()
 						m.emitTask(t, false)
 					},
@@ -1759,6 +1934,7 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 					if s.KeepOriginal {
 						t.Extras = append(t.Extras, burnedPath)
 					}
+					t.Rev++
 					m.mu.Unlock()
 					if !s.KeepOriginal {
 						_ = os.Remove(finalPath)
@@ -1794,7 +1970,8 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 		t.Total = fsize
 		t.Downloaded = fsize
 	}
-	cp := *t
+	cp := snapshotTaskLocked(t)
+	t.Rev++
 	m.mu.Unlock()
 
 	ctype := "video"
@@ -1805,16 +1982,17 @@ func (m *MediaEngine) runTask(t *MediaTask) {
 	}
 	recID, _ := m.hist.AddRecordWithPackage(
 		cp.vkey, cp.Title, cp.Platform, cp.Uploader, cp.URL, cp.Quality, cp.Filepath, cp.PackageDir,
-		cp.Total, "video", 0, cp.Thumbnail, ctype,
+		cp.Total, "video", 0, cp.Thumbnail, ctype, mediaOwnedFiles(cp)...,
 	)
 	if recID > 0 {
 		m.mu.Lock()
 		t.HistoryID = recID
 		cp.HistoryID = recID
+		t.Rev++
 		m.mu.Unlock()
 	}
 
-	m.emitTask(&cp, true)
+	m.emitTask(t, true)
 
 	allDone := m.activeCount() == 0
 	m.emit("taskDone", map[string]any{"task": &cp, "allDone": allDone})
@@ -2043,6 +2221,7 @@ func (m *MediaEngine) failTask(t *MediaTask, msg, raw string) {
 	t.ETA = nil
 	t.Error = msg
 	t.Stage = "下载失败"
+	t.Rev++
 	m.mu.Unlock()
 	m.emitTask(t, true)
 	if raw != "" {

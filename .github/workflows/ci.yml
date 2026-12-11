@@ -76,3 +76,35 @@ jobs:
       - name: Rust Tauri 宿主检查
         working-directory: desktop/src-tauri
         run: cargo check
+
+  windows-package:
+    name: Windows 安装版与便携版验收
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 构建 Windows 安装包与便携版
+        shell: pwsh
+        run: ./scripts/build_win.ps1 -PackageSmoke
+      - name: 实际安装并通过桌面宿主完成下载
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem desktop/src-tauri/target/release/bundle/nsis -Filter '*-setup.exe' | Select-Object -First 1
+          if (-not $setup) { throw "未生成 NSIS 安装包" }
+          $installDir = Join-Path $env:RUNNER_TEMP "sift-installed"
+          $install = Start-Process -FilePath $setup.FullName -ArgumentList "/S /D=$installDir" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "NSIS 安装失败：$($install.ExitCode)" }
+          node scripts/test_win_package.mjs "$installDir/sift.exe"
+          if ($LASTEXITCODE -ne 0) { throw "安装版验收失败" }
+          node scripts/test_win_package.mjs "dist/Sift-win/Sift.exe"
+          if ($LASTEXITCODE -ne 0) { throw "便携版验收失败" }

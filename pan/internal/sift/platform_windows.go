@@ -39,7 +39,7 @@ func TrashFile(p string) error {
 	if p == "" {
 		return nil
 	}
-	return os.RemoveAll(p)
+	return os.Remove(p)
 }
 
 func PlayDoneSound() {}

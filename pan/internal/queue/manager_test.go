@@ -21,11 +21,13 @@ import (
 
 // fileServer 是支持 Range、可调速度的测试文件服务器。
 type fileServer struct {
-	data   []byte
-	name   string
-	slow   time.Duration // 初始值（ServeHTTP 运行前设置）；运行期修改请用 setSlow
-	slowNs atomic.Int64
-	status int
+	data            []byte
+	name            string
+	slow            time.Duration // 初始值（ServeHTTP 运行前设置）；运行期修改请用 setSlow
+	slowNs          atomic.Int64
+	status          int
+	pauseAfterChunk atomic.Bool
+	firstChunk      chan struct{}
 }
 
 func (s *fileServer) setSlow(d time.Duration) { s.slowNs.Store(int64(d)) }
@@ -69,6 +71,15 @@ func (s *fileServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for off := 0; off < len(body); off += 32 << 10 {
 		e := min(off+32<<10, len(body))
 		if _, err := w.Write(body[off:e]); err != nil {
+			return
+		}
+		if s.pauseAfterChunk.Load() && len(body) > e && r.Method == http.MethodGet {
+			w.(http.Flusher).Flush()
+			select {
+			case s.firstChunk <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
 			return
 		}
 		if d := s.getSlow(); d > 0 {

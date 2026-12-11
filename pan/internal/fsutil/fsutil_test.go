@@ -1,6 +1,7 @@
 package fsutil
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -104,5 +105,69 @@ func TestSafeDeleteDownload(t *testing.T) {
 	// Safety guard: never delete download root itself
 	if IsSafeDeletionTarget(root, root) {
 		t.Fatalf("download root must never be a safe deletion target")
+	}
+}
+
+func TestRemoveOwnedFilesKeepsLegacyDirectoryAndSharedFiles(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "package")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	own, shared, note := filepath.Join(dir, "1080.mp4"), filepath.Join(dir, "cover.jpg"), filepath.Join(dir, "note.txt")
+	for _, path := range []string{own, shared, note} {
+		if err := os.WriteFile(path, []byte("test"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if deleted, err := RemoveOwnedFiles(dir, dir, root, nil, nil, os.Remove); len(deleted) != 0 || err != nil {
+		t.Fatalf("旧目录记录被视为文件：%v %v", deleted, err)
+	}
+	deleted, err := RemoveOwnedFiles(own, dir, root, []string{own, shared}, []DownloadReference{{Files: []string{shared}}}, os.Remove)
+	if len(deleted) != 1 || err != nil {
+		t.Fatalf("删除自有文件：%v %v", deleted, err)
+	}
+	if _, err := os.Stat(own); !os.IsNotExist(err) {
+		t.Fatalf("自有文件仍存在：%v", err)
+	}
+	for _, path := range []string{shared, note} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("应保留 %s：%v", path, err)
+		}
+	}
+}
+
+func TestRemoveOwnedFilesRetriesOnlyRemainingPaths(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "package")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	first, second := filepath.Join(dir, "first"), filepath.Join(dir, "second")
+	for _, path := range []string{first, second} {
+		if err := os.WriteFile(path, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owned := []string{first, second}
+	deleted, err := RemoveOwnedFiles(first, dir, root, owned, nil, func(path string) error {
+		if path == second {
+			return os.ErrPermission
+		}
+		return os.Remove(path)
+	})
+	if len(deleted) != 1 || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("部分删除：%v %v", deleted, err)
+	}
+	remaining := RemainingOwnedFiles(first, owned, deleted)
+	if err := os.WriteFile(first, []byte("user replacement"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err = RemoveOwnedFiles(first, dir, root, remaining, nil, os.Remove)
+	if len(deleted) != 1 || deleted[0] != second || err != nil {
+		t.Fatalf("重试范围：%v %v", deleted, err)
+	}
+	if content, err := os.ReadFile(first); err != nil || string(content) != "user replacement" {
+		t.Fatalf("用户后来放入的同名文件应保留：%s %v", content, err)
 	}
 }
