@@ -59,6 +59,7 @@ type savedMediaTask struct {
 	CloudUpload    bool                `json:"cloudUpload,omitempty"`
 	Sniffed        bool                `json:"sniffed,omitempty"`
 	BiliCID        int64               `json:"biliCid,omitempty"`
+	OrigLang       string              `json:"origLang,omitempty"`
 	RemovedOutputs []string            `json:"removedOutputs,omitempty"`
 	NativeOutput   *nativeMediaOutput  `json:"nativeOutput,omitempty"`
 }
@@ -85,7 +86,7 @@ func (m *MediaEngine) saveTasksLocked() error {
 		state.Tasks = append(state.Tasks, savedMediaTask{
 			Task: cp, VKey: task.vkey, Option: task.option, Output: task.outputSettings,
 			Stream: task.streamChoice, Precise: task.precise, CloudUpload: task.cloudUpload,
-			Sniffed: task.sniffed, BiliCID: task.biliCID, RemovedOutputs: cp.removedOutputs,
+			Sniffed: task.sniffed, BiliCID: task.biliCID, OrigLang: task.origLang, RemovedOutputs: cp.removedOutputs,
 			NativeOutput: task.nativeOutput,
 		})
 	}
@@ -119,7 +120,7 @@ func (m *MediaEngine) LoadSavedTasks() error {
 		}
 		m.seq.Store(max(m.seq.Load(), id))
 		task.vkey, task.option, task.outputSettings = saved.VKey, saved.Option, saved.Output
-		task.precise, task.cloudUpload, task.biliCID = saved.Precise, saved.CloudUpload, saved.BiliCID
+		task.precise, task.cloudUpload, task.biliCID, task.origLang = saved.Precise, saved.CloudUpload, saved.BiliCID, saved.OrigLang
 		task.sniffed, task.streamChoice = saved.Sniffed, saved.Stream
 		task.removedOutputs = saved.RemovedOutputs
 		task.nativeOutput = saved.NativeOutput

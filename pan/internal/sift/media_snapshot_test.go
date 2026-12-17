@@ -14,10 +14,11 @@ func TestAddDownloadReturnsSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer history.Close()
+	ctx, stopBase := context.WithCancel(context.Background())
 	done := make(chan struct{}, 1)
 	m := &MediaEngine{
 		settings: LoadSettings(dir), secrets: NewSecretStore(dir), hist: history,
-		dataDir: dir, baseCtx: context.Background(), limiter: NewDynamicLimiter(1),
+		dataDir: dir, baseCtx: ctx, stopBase: stopBase, limiter: NewDynamicLimiter(1),
 		tasks:  map[int64]*MediaTask{},
 		videos: map[string]*ParsedVideo{"post": {Title: "测试", Options: []QualityOption{{Kind: "gallery", Format: "gallery+md"}}}},
 		emit: func(event string, _ any) {
@@ -26,6 +27,7 @@ func TestAddDownloadReturnsSnapshot(t *testing.T) {
 			}
 		},
 	}
+	defer m.Shutdown()
 	task, err := m.AddDownload(DownloadRequest{VideoID: "post", OutDir: dir})
 	if err != nil {
 		t.Fatal(err)

@@ -1,3 +1,7 @@
+import {
+  Check, ChevronDown, CircleAlert, CircleCheck, CircleMinus, Clock3,
+  Files, ListChecks, Loader2, RotateCcw,
+} from 'lucide-react';
 import type { LinkItem } from '../lib/linkBatch';
 import { useI18n } from '../lib/i18n';
 
@@ -7,44 +11,86 @@ export function LinkBatchList({ items, onRetry }: {
 }) {
   const { tr } = useI18n();
   if (!items.length) return null;
-  const failed = items.filter((item) => item.status === 'failed');
-  const done = items.filter((item) => item.status === 'done').length;
-  const pending = items.filter((item) => ['queued', 'working', 'selecting'].includes(item.status)).length;
+  const failed = items.filter(item => item.status === 'failed');
+  const done = items.filter(item => item.status === 'done').length;
+  const skipped = items.filter(item => item.status === 'skipped').length;
+  const finished = done + skipped + failed.length;
+  const pending = items.length - finished;
   const statuses = {
-    queued: tr('待处理', 'Waiting'),
-    working: tr('处理中', 'Processing'),
-    selecting: tr('待选择', 'Select files'),
-    done: tr('已处理', 'Processed'),
-    failed: tr('失败', 'Failed'),
-    skipped: tr('已跳过', 'Skipped'),
+    queued: { label: tr('待处理', 'Waiting'), icon: Clock3 },
+    working: { label: tr('处理中', 'Processing'), icon: Loader2 },
+    selecting: { label: tr('待选择', 'Select files'), icon: Files },
+    done: { label: tr('已处理', 'Processed'), icon: CircleCheck },
+    failed: { label: tr('失败', 'Failed'), icon: CircleAlert },
+    skipped: { label: tr('已跳过', 'Skipped'), icon: CircleMinus },
   };
+  const summary = pending ? tr('正在处理链接', 'Processing links')
+    : failed.length === items.length ? tr('链接处理失败', 'Link processing failed')
+    : failed.length ? tr('部分链接需要重试', 'Links need attention')
+    : tr('链接处理完成', 'Links processed');
+  const Badge = pending ? ListChecks : failed.length ? CircleAlert : Check;
   return (
-    <details className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-2 text-sm">
-      <summary className="cursor-pointer">
-        {tr(`链接 ${items.length} · 成功 ${done} · 待处理 ${pending} · 失败 ${failed.length}`,
-            `Links ${items.length} · Processed ${done} · Pending ${pending} · Failed ${failed.length}`)}
+    <details className="sift-glass batch-status">
+      <summary>
+        <span className="batch-overview" aria-live="polite">
+          <span className={`batch-badge ${pending ? 'working' : failed.length ? 'failed' : 'done'}`}>
+            <Badge size={17} aria-hidden="true" />
+          </span>
+          <strong>{summary}</strong>
+          <span className="batch-count">{finished} / {items.length}</span>
+        </span>
+        <span className="batch-stats">
+          <span><CircleCheck size={14} aria-hidden="true" className={done ? 'done' : ''} />{tr('成功', 'Success')} <b>{done}</b></span>
+          <span><Clock3 size={14} aria-hidden="true" />{tr('待处理', 'Pending')} <b>{pending}</b></span>
+          {skipped > 0 && <span><CircleMinus size={14} aria-hidden="true" />{tr('跳过', 'Skipped')} <b>{skipped}</b></span>}
+          <span className={failed.length ? 'failed' : ''}><CircleAlert size={14} aria-hidden="true" />{tr('失败', 'Failed')} <b>{failed.length}</b></span>
+        </span>
+        <ChevronDown className="batch-chevron" size={16} aria-hidden="true" />
+        {pending > 0 && (
+          <span className="batch-track" role="progressbar" aria-label={tr('链接处理进度', 'Link progress')}
+            aria-valuemin={0} aria-valuenow={finished} aria-valuemax={items.length}>
+            <span style={{ width: `${100 * finished / items.length}%` }} />
+          </span>
+        )}
       </summary>
-      {failed.length > 0 && (
-        <button type="button" className="my-2 underline" onClick={() => failed.forEach(onRetry)}>
-          {tr('仅重试失败项', 'Retry failed links')}
-        </button>
-      )}
-      <ul className="sift-scroll mt-2 max-h-[13rem] space-y-1 overflow-auto">
-        {items.map((item) => (
-          <li key={item.id} className="flex items-start gap-2 rounded-lg px-2 py-1">
-            <div className="min-w-0 flex-1">
-              <p className="truncate">{item.url.split(/[?#]/, 1)[0]}</p>
-              {item.error && <p className="break-words text-xs text-[var(--text-secondary)]">{item.error}</p>}
-            </div>
-            <span className="shrink-0 text-xs text-[var(--text-secondary)]">{statuses[item.status]}</span>
-            {['queued', 'failed', 'skipped'].includes(item.status) && (
-              <button type="button" className="shrink-0 text-xs underline" onClick={() => onRetry(item)}>
-                {item.status === 'queued' ? tr('处理', 'Open') : tr('重试', 'Retry')}
-              </button>
-            )}
-          </li>
-        ))}
-      </ul>
+      <div className="batch-details">
+        {failed.length > 0 && (
+          <button type="button" className="batch-retry" onClick={() => failed.forEach(onRetry)}>
+            <RotateCcw size={13} aria-hidden="true" />
+            {tr(`重试失败项 (${failed.length})`, `Retry failed (${failed.length})`)}
+          </button>
+        )}
+        <ul className="sift-scroll max-h-[13rem] overflow-auto">
+          {items.map(item => {
+            const { label, icon: Icon } = statuses[item.status];
+            return (
+              <li key={item.id}>
+                <Icon size={15} aria-hidden="true" className={item.status === 'working' ? 'working motion-safe:animate-spin' : item.status} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <p className="min-w-0 truncate selectable">{item.url.split(/[?#]/, 1)[0]}</p>
+                    {item.kind === 'direct' && (
+                      <span
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[0.65rem] font-medium"
+                        style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                      >
+                        {tr('直链入队', 'Direct')}
+                      </span>
+                    )}
+                  </div>
+                  {item.error && <p className="failed break-words">{item.error}</p>}
+                </div>
+                <span className={item.status}>{label}</span>
+                {['queued', 'failed', 'skipped'].includes(item.status) && (
+                  <button type="button" onClick={() => onRetry(item)}>
+                    {item.status === 'queued' ? tr('处理', 'Open') : tr('重试', 'Retry')}
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </div>
     </details>
   );
 }

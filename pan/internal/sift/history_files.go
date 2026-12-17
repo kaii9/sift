@@ -100,8 +100,50 @@ func (h *History) DownloadKey(id int64) (string, error) {
 func (h *History) DeleteDownloadKey(vkey string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	_, _ = h.db.Exec("DELETE FROM subtitle_cues WHERE history_id IN (SELECT id FROM downloads WHERE vkey=?)", vkey)
+	_, _ = h.db.Exec("DELETE FROM subtitle_files WHERE history_id IN (SELECT id FROM downloads WHERE vkey=?)", vkey)
 	_, err := h.db.Exec("DELETE FROM downloads WHERE vkey=?", vkey)
 	return err
+}
+
+// DownloadRecordForServing fetches a download row and its owned file list for
+// authenticated remote preview/download. Never accepts arbitrary disk paths.
+func (h *History) DownloadRecordForServing(id int64) (*HistoryRow, []string, bool) {
+	if id <= 0 {
+		return nil, nil, false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var r HistoryRow
+	var manifest string
+	err := h.db.QueryRow(
+		`SELECT id, COALESCE(kind,'video'), COALESCE(NULLIF(custom_title,''), title, ''), COALESCE(platform,''),
+		 COALESCE(url,''), COALESCE(filepath,''), COALESCE(package_dir,''), COALESCE(content_type,''), COALESCE(owned_files,'')
+		 FROM downloads WHERE id=?`, id,
+	).Scan(&r.ID, &r.Kind, &r.Title, &r.Platform, &r.URL, &r.Filepath, &r.PackageDir, &r.ContentType, &manifest)
+	if err != nil {
+		return nil, nil, false
+	}
+	files, _ := decodeOwnedFiles(manifest)
+	return &r, files, true
+}
+
+// FindDownloadID looks up the latest download history ID matching a vkey or exact filepath.
+func (h *History) FindDownloadID(vkey, fp string) int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var id int64
+	if vkey != "" {
+		if err := h.db.QueryRow("SELECT id FROM downloads WHERE vkey=? ORDER BY ts DESC LIMIT 1", vkey).Scan(&id); err == nil && id > 0 {
+			return id
+		}
+	}
+	if fp != "" {
+		if err := h.db.QueryRow("SELECT id FROM downloads WHERE filepath=? ORDER BY ts DESC LIMIT 1", fp).Scan(&id); err == nil && id > 0 {
+			return id
+		}
+	}
+	return 0
 }
 
 func trashCommandError(output []byte, err error) error {

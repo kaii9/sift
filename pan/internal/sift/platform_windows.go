@@ -14,6 +14,9 @@ func hideCmd(c *exec.Cmd) *exec.Cmd {
 	return c
 }
 
+// HideCmd hides the console window for child processes on Windows.
+func HideCmd(c *exec.Cmd) *exec.Cmd { return hideCmd(c) }
+
 func OpenPath(p string) error {
 	if p == "" {
 		return nil

@@ -1,26 +1,34 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
+  Bot,
   Check,
+  Cloud,
+  Copy,
   Cpu,
   Download,
   FolderOpen,
   Globe,
+  KeyRound,
   Languages,
   Loader2,
   Monitor,
   Moon,
   Palette,
   RefreshCw,
+  ShieldCheck,
+  Smartphone,
   Sun,
+  Terminal,
 } from 'lucide-react';
 import { ModalDialog } from './ModalDialog';
-import type { AppSettings, BootstrapData, LanguageMode, ThemeMode } from '../types';
+import { BotSettingsPanel } from './BotSettingsPanel';
+import type { AppSettings, BootstrapData, LanguageMode, RemoteStatus, ThemeMode } from '../types';
 import { useI18n } from '../lib/i18n';
-import { mediaRpc, pickDirectory } from '../lib/ipc';
+import { isTauri, listenMediaEvents, mediaRpc, pickDirectory, writeClipboard } from '../lib/ipc';
 import { SPRING_SNAPPY } from '../lib/motion';
 
-type SettingsTab = 'appearance' | 'download' | 'network' | 'core';
+type SettingsTab = 'appearance' | 'download' | 'network' | 'bots' | 'core';
 
 interface SettingsModalProps {
   open: boolean;
@@ -37,10 +45,12 @@ const TABS: Array<{
   zh: string;
   en: string;
   icon: React.ComponentType<{ className?: string; style?: React.CSSProperties }>;
+  desktopOnly?: boolean;
 }> = [
   { id: 'appearance', zh: '外观与通用', en: 'Appearance', icon: Palette },
   { id: 'download', zh: '下载与媒体', en: 'Downloads', icon: Download },
-  { id: 'network', zh: '网络与代理', en: 'Network', icon: Globe },
+  { id: 'network', zh: '网络与手机访问', en: 'Network & Remote', icon: Globe },
+  { id: 'bots', zh: '机器人遥控', en: 'Bots', icon: Bot, desktopOnly: true },
   { id: 'core', zh: '关于与更新', en: 'About', icon: Cpu },
 ];
 
@@ -103,18 +113,179 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     repo: string;
     release: OfficialReleaseInfo | null;
   } | null>(null);
+  const [remoteStatus, setRemoteStatus] = useState<RemoteStatus | null>(null);
+  const [remoteBusy, setRemoteBusy] = useState(false);
+  const [installingCloudflared, setInstallingCloudflared] = useState(false);
+  const [remotePortDraft, setRemotePortDraft] = useState(String(settings.remote_port || 8787));
+  const [showRemoteToken, setShowRemoteToken] = useState(false);
+
+  const loadRemoteStatus = () => {
+    if (!isTauri()) return;
+    mediaRpc<RemoteStatus>('remoteStatus')
+      .then((st) => {
+        if (st) {
+          setRemoteStatus(st);
+          setRemotePortDraft(String(st.port || 8787));
+        }
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    if (!open || !isTauri()) return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listenMediaEvents((ev) => {
+      if (!active || ev.event !== 'remoteStatus' || !ev.data) return;
+      const st = ev.data as RemoteStatus;
+      setRemoteStatus(st);
+      if (st.port) setRemotePortDraft(String(st.port));
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || !isTauri() || remoteStatus?.tunnelState !== 'starting') return;
+    const timer = window.setInterval(loadRemoteStatus, 1500);
+    return () => window.clearInterval(timer);
+  }, [open, remoteStatus?.tunnelState]);
 
   useEffect(() => {
     if (open) {
       setTab(initialTab);
+      setShowRemoteToken(false);
       mediaRpc<{ current: string; ffmpegVersion?: string }>('coreVersion')
         .then((v) => {
           setYtdlpVersion(v?.current || '');
           if (v?.ffmpegVersion) setFfmpegVersion(v.ffmpegVersion);
         })
         .catch(() => {});
+      loadRemoteStatus();
     }
   }, [open, initialTab]);
+
+  const applyRemoteConfig = async (patch: {
+    enabled?: boolean;
+    bind?: string;
+    port?: number;
+    trustTailscale?: boolean;
+  }) => {
+    if (!isTauri() || remoteBusy) return;
+    setRemoteBusy(true);
+    try {
+      const next = await mediaRpc<RemoteStatus>('remoteConfigure', patch);
+      setRemoteStatus(next);
+      setRemotePortDraft(String(next.port || 8787));
+      onUpdateSettings({
+        remote_enabled: next.enabled,
+        remote_bind: next.bind,
+        remote_port: next.port,
+        remote_trust_tailscale: Boolean(next.trustTailscale),
+      });
+      if (next.error) {
+        onNotify('error', tr('远程访问启动失败', 'Remote server error'), next.error);
+      } else if (next.bind === 'cloudflare' && next.tunnelError) {
+        onNotify('warning', tr('Cloudflare 隧道提示', 'Cloudflare Tunnel notice'), next.tunnelError);
+      } else if (patch.enabled === true) {
+        onNotify(
+          'success',
+          next.bind === 'cloudflare'
+            ? tr('Cloudflare 随机公网隧道已开启', 'Cloudflare Quick Tunnel enabled')
+            : tr('手机远程网页访问已开启', 'Mobile Web Access enabled'),
+          next.tunnelUrl || next.urls?.[0],
+        );
+      } else if (patch.enabled === false) {
+        onNotify('info', tr('手机远程网页访问已关闭（已释放监听端口）', 'Mobile Web Access stopped'));
+      } else if (patch.bind === 'cloudflare' && next.running) {
+        onNotify(
+          'success',
+          next.tunnelUrl
+            ? tr('已生成随机公网 HTTPS 域名', 'Random HTTPS domain ready')
+            : tr('正在建立 Cloudflare 临时隧道…', 'Starting Cloudflare Quick Tunnel…'),
+          next.tunnelUrl,
+        );
+      } else if (patch.trustTailscale === true) {
+        onNotify(
+          'success',
+          tr('已开启 Tailscale 私网免令牌直连', 'Tailscale private auto-trust enabled'),
+          tr('手机在 Tailscale 内网直接打开地址即可进入，无需扫码或输令牌', 'Peers in 100.64.0.0/10 can now connect without a token'),
+        );
+      } else if (patch.trustTailscale === false) {
+        onNotify('info', tr('已关闭 Tailscale 免令牌直连（恢复令牌鉴权）', 'Tailscale auto-trust disabled'));
+      }
+    } catch (e) {
+      onNotify('error', tr('更新远程访问失败', 'Failed to update remote access'), e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemoteBusy(false);
+    }
+  };
+
+  const rotateRemoteToken = async () => {
+    if (!isTauri() || remoteBusy) return;
+    setRemoteBusy(true);
+    try {
+      const next = await mediaRpc<RemoteStatus>('remoteRotateToken');
+      setRemoteStatus(next);
+      onNotify('success', tr('访问令牌已重置', 'Access token rotated'), tr('所有旧手机会话已失效，请重新扫码配对', 'Existing mobile sessions were signed out'));
+    } catch (e) {
+      onNotify('error', tr('重置令牌失败', 'Failed to rotate token'), e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemoteBusy(false);
+    }
+  };
+
+  const restartRemoteTunnel = async () => {
+    if (!isTauri() || remoteBusy) return;
+    setRemoteBusy(true);
+    try {
+      const next = await mediaRpc<RemoteStatus>('remoteRestartTunnel', {}, 45);
+      setRemoteStatus(next);
+      if (next.tunnelState === 'running' && next.tunnelUrl) {
+        onNotify('success', tr('已生成并连通新的随机公网域名', 'New random HTTPS tunnel is live'), next.tunnelUrl);
+      } else if (next.tunnelState === 'starting') {
+        onNotify('info', tr('正在注册 Cloudflare 边缘通道…', 'Registering Cloudflare edge connection…'));
+      } else if (next.tunnelError) {
+        onNotify('error', tr('隧道重连失败', 'Tunnel restart failed'), next.tunnelError);
+      }
+    } catch (e) {
+      onNotify('error', tr('重新生成域名失败', 'Failed to restart tunnel'), e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemoteBusy(false);
+    }
+  };
+
+  const installCloudflaredTool = async () => {
+    if (!isTauri() || installingCloudflared || remoteBusy) return;
+    setInstallingCloudflared(true);
+    try {
+      const next = await mediaRpc<RemoteStatus>('remoteInstallCloudflared', {}, 240);
+      setRemoteStatus(next);
+      onNotify(
+        'success',
+        tr('cloudflared 下载完成', 'cloudflared installed'),
+        next.tunnelUrl || tr('现在可一键开启随机公网域名', 'Ready to start Cloudflare Quick Tunnel'),
+      );
+    } catch (e) {
+      onNotify('error', tr('下载 cloudflared 失败', 'Failed to install cloudflared'), e instanceof Error ? e.message : String(e));
+    } finally {
+      setInstallingCloudflared(false);
+    }
+  };
+
+  const copyRemoteText = async (text: string, label: string) => {
+    try {
+      await writeClipboard(text);
+      onNotify('success', label);
+    } catch (e) {
+      onNotify('error', tr('复制失败', 'Copy failed'), e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const chooseDownloadDir = async () => {
     const dir = await pickDirectory(settings.download_dir);
@@ -211,11 +382,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onClose={onClose}
       title={tr('偏好设置', 'Settings')}
       subtitle={tr('所有更改自动实时保存', 'Changes are saved automatically')}
-      widthClass="w-[min(94vw,660px)]"
+      widthClass="w-[min(94vw,720px)]"
     >
       {/* Tab Bar */}
       <div className="mb-4 flex flex-wrap gap-1 rounded-xl p-1" style={{ background: 'var(--bg-subtle)' }}>
-        {TABS.map((t) => {
+        {TABS.filter((t) => !t.desktopOnly || isTauri()).map((t) => {
           const Icon = t.icon;
           const active = tab === t.id;
           return (
@@ -500,7 +671,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 value={settings.codec_preference}
                 onChange={(e) => onUpdateSettings({ codec_preference: e.target.value })}
                 className="h-9 w-full rounded-xl px-2.5 text-[0.78125rem] outline-none"
-                style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
+                style={{ color: 'var(--text-primary)' }}
               >
                 {Object.entries(bootstrap?.optionLabels.codecPreferences || {}).map(([k, v]) => (
                   <option key={k} value={k}>
@@ -517,7 +688,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 value={settings.filename_template}
                 onChange={(e) => onUpdateSettings({ filename_template: e.target.value })}
                 className="h-9 w-full rounded-xl px-2.5 text-[0.78125rem] outline-none"
-                style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
+                style={{ color: 'var(--text-primary)' }}
               >
                 {Object.entries(bootstrap?.optionLabels.filenameTemplates || {}).map(([k, v]) => (
                   <option key={k} value={k}>
@@ -537,7 +708,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 value={settings.subfolder}
                 onChange={(e) => onUpdateSettings({ subfolder: e.target.value })}
                 className="h-9 w-full rounded-xl px-2.5 text-[0.78125rem] outline-none"
-                style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
+                style={{ color: 'var(--text-primary)' }}
               >
                 {Object.entries(bootstrap?.optionLabels.subfolderModes || {}).map(([k, v]) => (
                   <option key={k} value={k}>
@@ -554,7 +725,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 value={settings.sub_langs}
                 onChange={(e) => onUpdateSettings({ sub_langs: e.target.value })}
                 className="h-9 w-full rounded-xl px-2.5 text-[0.78125rem] outline-none"
-                style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
+                style={{ color: 'var(--text-primary)' }}
               >
                 {Object.entries(bootstrap?.optionLabels.subLangModes || {}).map(([k, v]) => (
                   <option key={k} value={k}>
@@ -607,16 +778,481 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
       )}
 
-      {/* 3. Network & Proxy */}
+      {/* 3. Network & Remote Access */}
       {tab === 'network' && (
         <div className="space-y-4">
+          {/* Mobile / Remote Web PWA Access (Desktop host control only; default OFF, placed first for immediate visibility) */}
+          {isTauri() && (
+            <div
+              className="space-y-3 rounded-2xl p-4"
+              style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)' }}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <Smartphone className="mt-0.5 h-4 w-4 shrink-0" style={{ color: 'var(--accent)' }} />
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-[0.875rem] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                        {tr('手机远程网页访问（PWA / Tailscale）', 'Mobile Web Access (PWA / Tailscale)')}
+                      </p>
+                      <span
+                        className="rounded-md px-1.5 py-0.5 text-[0.6875rem] font-medium"
+                        style={{
+                          background: remoteStatus?.running ? 'var(--success-soft)' : 'var(--bg-surface-solid)',
+                          color: remoteStatus?.running ? 'var(--success)' : 'var(--text-muted)',
+                        }}
+                      >
+                        {remoteStatus?.running ? tr('运行中', 'Running') : tr('已关闭（零端口暴露）', 'Off (No Port Open)')}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[0.75rem] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                      {tr(
+                        '开启后手机无需装 App，通过私密网页即可遥控本机下载、在线播视频或保存到相册。推荐仅配合 Tailscale 私人组网使用，切勿直接映射至公网。',
+                        'Control downloads, stream videos, or save files to your phone from a private PWA. Recommended over Tailscale only—never expose directly to the public internet.',
+                      )}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-label={tr('开启手机远程网页访问', 'Toggle Mobile Web Access')}
+                  aria-checked={Boolean(remoteStatus?.enabled ?? settings.remote_enabled)}
+                  disabled={remoteBusy}
+                  onClick={() => void applyRemoteConfig({ enabled: !(remoteStatus?.enabled ?? settings.remote_enabled) })}
+                  className="relative mt-0.5 flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50"
+                  style={{
+                    background: (remoteStatus?.enabled ?? settings.remote_enabled) ? 'var(--accent)' : 'var(--border-strong)',
+                  }}
+                >
+                  <span
+                    className="block h-5 w-5 rounded-full bg-white shadow transition-transform"
+                    style={{
+                      transform: (remoteStatus?.enabled ?? settings.remote_enabled) ? 'translateX(22px)' : 'translateX(2px)',
+                    }}
+                  />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-[1fr_110px_auto]">
+                <div>
+                  <label className="mb-1 block text-[0.71875rem]" style={{ color: 'var(--text-secondary)' }}>
+                    {tr('访问方式 / 监听网卡', 'Access Mode / Interface')}
+                  </label>
+                  <select
+                    value={remoteStatus?.bind || settings.remote_bind || 'tailscale'}
+                    disabled={remoteBusy}
+                    onChange={(e) => void applyRemoteConfig({ bind: e.target.value })}
+                    className="h-9 w-full rounded-xl px-2.5 text-[0.78125rem] outline-none"
+                    style={{ color: 'var(--text-primary)' }}
+                  >
+                    <option value="tailscale">
+                      {remoteStatus?.tailscaleIp
+                        ? tr(`Tailscale 私有内网 (${remoteStatus.tailscaleIp})`, `Tailscale Private (${remoteStatus.tailscaleIp})`)
+                        : tr('Tailscale 私有内网（推荐）', 'Tailscale Private Network (Recommended)')}
+                    </option>
+                    <option value="lan">{tr('家庭局域网（同一 Wi-Fi）', 'Home LAN (Same Wi-Fi)')}</option>
+                    <option value="cloudflare">{tr('Cloudflare 临时公网隧道（随机 HTTPS 域名）', 'Cloudflare Quick Tunnel (Random HTTPS URL)')}</option>
+                    <option value="localhost">{tr('仅本机（127.0.0.1 · 配合自建反代 / Serve）', 'Localhost Only (127.0.0.1 · Custom Proxy / Serve)')}</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[0.71875rem]" style={{ color: 'var(--text-secondary)' }}>
+                    {tr('端口', 'Port')}
+                  </label>
+                  <input
+                    type="number"
+                    min={1024}
+                    max={65535}
+                    value={remotePortDraft}
+                    onChange={(e) => setRemotePortDraft(e.target.value)}
+                    className="h-9 w-full rounded-xl px-2.5 text-[0.78125rem] tabular-nums outline-none"
+                    style={{ background: 'var(--bg-surface-solid)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
+                  />
+                </div>
+                <div className="flex items-end">
+                  <button
+                    type="button"
+                    disabled={remoteBusy}
+                    onClick={() => {
+                      const p = Number(remotePortDraft);
+                      if (Number.isInteger(p) && p >= 1024 && p <= 65535) {
+                        void applyRemoteConfig({ port: p });
+                      } else {
+                        onNotify('warning', tr('端口号需在 1024–65535 之间', 'Port must be between 1024 and 65535'));
+                      }
+                    }}
+                    className="h-9 rounded-xl px-3 text-[0.78125rem] font-medium transition-colors hover:bg-[var(--bg-subtle-hover)] disabled:opacity-50"
+                    style={{ background: 'var(--bg-surface-solid)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
+                  >
+                    {tr('应用端口', 'Apply')}
+                  </button>
+                </div>
+              </div>
+
+              {(remoteStatus?.bind || settings.remote_bind || 'tailscale') === 'tailscale' && (
+                <div
+                  className="flex items-center justify-between gap-3 rounded-xl px-3 py-2.5"
+                  style={{ background: 'var(--bg-surface-solid)', border: '1px solid var(--border-subtle)' }}
+                >
+                  <div className="min-w-0">
+                    <p className="text-[0.78125rem] font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {tr('信任 Tailscale 私网，免扫码 / 免输令牌直接进入', 'Trust Tailscale private network (no token required)')}
+                    </p>
+                    <p className="mt-0.5 text-[0.6875rem] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                      {tr(
+                        '仅限单人独享的 Tailscale 账号：只放行 100.64.0.0/10 网段直连并保留跨站拦截；关闭时首次配对也可持久免重扫（90 天有效，重启电脑不掉线）。',
+                        'For personal single-user Tailnets only: trusts peers in 100.64.0.0/10 while keeping CSRF/Origin checks. When off, paired devices stay signed in for 90 days across restarts.',
+                      )}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label={tr('信任 Tailscale 私网免输令牌', 'Trust Tailscale private network')}
+                    aria-checked={Boolean(remoteStatus?.trustTailscale ?? settings.remote_trust_tailscale)}
+                    disabled={remoteBusy}
+                    onClick={() =>
+                      void applyRemoteConfig({
+                        trustTailscale: !(remoteStatus?.trustTailscale ?? settings.remote_trust_tailscale),
+                      })
+                    }
+                    className="relative flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-50"
+                    style={{
+                      background: (remoteStatus?.trustTailscale ?? settings.remote_trust_tailscale)
+                        ? 'var(--accent)'
+                        : 'var(--border-strong)',
+                    }}
+                  >
+                    <span
+                      className="block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform"
+                      style={{
+                        transform: (remoteStatus?.trustTailscale ?? settings.remote_trust_tailscale)
+                          ? 'translateX(19px)'
+                          : 'translateX(3px)',
+                      }}
+                    />
+                  </button>
+                </div>
+              )}
+
+              {(remoteStatus?.bind || settings.remote_bind || 'tailscale') === 'localhost' && (
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl px-3 py-2.5"
+                  style={{ background: 'var(--bg-surface-solid)', border: '1px solid var(--border-subtle)' }}
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[0.78125rem] font-medium" style={{ color: 'var(--text-primary)' }}>
+                      {tr('免终端一键生成随机公网 HTTPS 域名', 'One-click random public HTTPS URL (no terminal)')}
+                    </p>
+                    <p className="mt-0.5 text-[0.6875rem] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                      {tr(
+                        '基于仅本机 127.0.0.1 启动内置 Cloudflare 临时隧道，手机免装 App 直接浏览器访问，关闭即销毁。',
+                        'Runs a managed Cloudflare Quick Tunnel over 127.0.0.1—no phone app needed, stops cleanly when turned off.',
+                      )}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={remoteBusy}
+                    onClick={() => void applyRemoteConfig({ bind: 'cloudflare', enabled: true })}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl px-3 text-[0.75rem] font-medium transition-colors disabled:opacity-50"
+                    style={{ background: 'var(--accent)', color: 'var(--on-accent)' }}
+                  >
+                    {remoteBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Cloud className="h-3.5 w-3.5" />}
+                    <span>{tr('开启随机公网隧道', 'Start Quick Tunnel')}</span>
+                  </button>
+                </div>
+              )}
+
+              {(remoteStatus?.bind || settings.remote_bind || 'tailscale') === 'cloudflare' && (
+                <div
+                  className="space-y-2 rounded-xl px-3 py-2.5"
+                  style={{ background: 'var(--bg-surface-solid)', border: '1px solid var(--border-subtle)' }}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      {remoteStatus?.tunnelState === 'starting' || remoteBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" style={{ color: 'var(--accent)' }} />
+                      ) : (
+                        <Cloud
+                          className="h-3.5 w-3.5 shrink-0"
+                          style={{
+                            color:
+                              remoteStatus?.tunnelState === 'running'
+                                ? 'var(--success)'
+                                : remoteStatus?.tunnelState === 'error' || remoteStatus?.tunnelState === 'missing'
+                                  ? 'var(--warning)'
+                                  : 'var(--accent)',
+                          }}
+                        />
+                      )}
+                      <span className="text-[0.78125rem] font-medium" style={{ color: 'var(--text-primary)' }}>
+                        {remoteStatus?.tunnelState === 'running'
+                          ? tr('Cloudflare 临时隧道已连通（边缘节点注册完成）', 'Cloudflare Quick Tunnel live (edge registered)')
+                          : remoteStatus?.tunnelState === 'starting'
+                            ? remoteStatus?.tunnelUrl
+                              ? tr('已申请随机域名，正在注册边缘通道（约 5–15 秒，完成后显示二维码）…', 'Domain allocated, registering Cloudflare edge connection (5–15s)…')
+                              : tr('正在申请随机 HTTPS 域名并建立边缘通道（约 5–15 秒）…', 'Requesting random HTTPS domain & edge connection (5–15s)…')
+                            : remoteStatus?.tunnelState === 'error'
+                              ? tr('Cloudflare 隧道未连通', 'Cloudflare Tunnel disconnected')
+                              : remoteStatus?.cloudflaredFound === false
+                                ? tr('未检测到本机 cloudflared 组件', 'cloudflared binary not found')
+                                : tr('每次开启自动生成随机 trycloudflare.com 域名，关闭即销毁', 'Generates a fresh random trycloudflare.com URL each time you turn it on')}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {remoteStatus?.cloudflaredFound === false ? (
+                        <button
+                          type="button"
+                          disabled={installingCloudflared || remoteBusy}
+                          onClick={() => void installCloudflaredTool()}
+                          className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[0.71875rem] font-medium disabled:opacity-50"
+                          style={{ background: 'var(--accent)', color: 'var(--on-accent)' }}
+                        >
+                          {installingCloudflared ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
+                          <span>{installingCloudflared ? tr('下载中…', 'Downloading…') : tr('一键自动下载', 'Auto-Install')}</span>
+                        </button>
+                      ) : remoteStatus?.running ? (
+                        <button
+                          type="button"
+                          disabled={remoteBusy}
+                          onClick={() => void restartRemoteTunnel()}
+                          className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[0.71875rem] font-medium hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                          style={{ border: '1px solid var(--border-subtle)', color: 'var(--accent)' }}
+                        >
+                          <RefreshCw className={`h-3 w-3 ${remoteBusy ? 'animate-spin' : ''}`} />
+                          <span>
+                            {remoteStatus?.tunnelState === 'error'
+                              ? tr('重试连接', 'Retry')
+                              : tr('换个随机域名', 'New Random URL')}
+                          </span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={remoteBusy}
+                          onClick={() => void applyRemoteConfig({ bind: 'cloudflare', enabled: true })}
+                          className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[0.71875rem] font-medium disabled:opacity-50"
+                          style={{ background: 'var(--accent)', color: 'var(--on-accent)' }}
+                        >
+                          <Cloud className="h-3 w-3" />
+                          <span>{tr('立即生成随机域名', 'Generate URL Now')}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {remoteStatus?.tunnelError && (
+                    <p className="rounded-lg px-2.5 py-1.5 text-[0.71875rem]" style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}>
+                      {remoteStatus.tunnelError}
+                    </p>
+                  )}
+                  <p className="text-[0.6875rem] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+                    {tr(
+                      '手机无需安装任何 App，直接用浏览器访问并凭下方令牌鉴权（已按访客真实 IP 隔离限流）；不需要时请关闭开关以断开公网入口。',
+                      'No phone app required—access in any browser with token auth and per-visitor rate limiting. Turn off when done to close the public URL.',
+                    )}
+                  </p>
+                </div>
+              )}
+
+              {remoteStatus?.error && (
+                <p className="rounded-xl px-3 py-2 text-[0.75rem]" style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}>
+                  {remoteStatus.error}
+                </p>
+              )}
+
+              {!remoteStatus?.running && !remoteStatus?.error && (
+                <p
+                  className="rounded-xl px-3 py-2 text-[0.75rem]"
+                  style={{ background: 'var(--bg-surface-solid)', border: '1px dashed var(--border-subtle)', color: 'var(--text-muted)' }}
+                >
+                  {tr(
+                    '点击右上角开关开启后，此处将立即显示手机扫码配对二维码、访问地址与 iOS 快捷指令 URL。',
+                    'Turn on the switch above to immediately generate the pairing QR code, access URL, and iOS Shortcut link here.',
+                  )}
+                </p>
+              )}
+
+              {remoteStatus?.running && remoteStatus.tailscaleMissing && (
+                <p className="rounded-xl px-3 py-2 text-[0.75rem]" style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}>
+                  {tr(
+                    '未检测到已连接的 Tailscale 虚拟网卡，已自动安全回退到仅本机监听（127.0.0.1）。请先启动 Tailscale 或临时切换为「家庭局域网」。',
+                    'No active Tailscale interface detected; safely bound to 127.0.0.1 only. Start Tailscale or switch to Home LAN.',
+                  )}
+                </p>
+              )}
+
+              {remoteStatus?.running && !remoteStatus.webDirReady && (
+                <p className="rounded-xl px-3 py-2 text-[0.75rem]" style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}>
+                  {tr(
+                    '未找到内置网页静态资源目录（web/ 或 desktop/dist），请先运行构建脚本打包前端资源。',
+                    'Web UI bundle (web/ or desktop/dist) not found; run the build script first.',
+                  )}
+                </p>
+              )}
+
+              {remoteStatus?.running && (remoteStatus.bind !== 'cloudflare' || (remoteStatus.tunnelState === 'running' && Boolean(remoteStatus.tunnelUrl))) && (
+                <div
+                  className="flex flex-col gap-3 rounded-xl p-3 sm:flex-row sm:items-center"
+                  style={{ background: 'var(--bg-surface-solid)', border: '1px solid var(--border-subtle)' }}
+                >
+                  {remoteStatus.qrDataUrl && (
+                    <div className="flex shrink-0 flex-col items-center">
+                      <img
+                        src={remoteStatus.qrDataUrl}
+                        alt={tr('手机配对二维码', 'Mobile pairing QR code')}
+                        className="h-32 w-32 rounded-xl bg-white p-1.5"
+                      />
+                      <span className="mt-1 text-center text-[0.6875rem]" style={{ color: 'var(--text-muted)' }}>
+                        {remoteStatus.bind === 'cloudflare' && remoteStatus.tunnelUrl
+                          ? tr('手机扫码直连随机公网域名', 'Scan to open random HTTPS URL')
+                          : remoteStatus.trustTailscale && remoteStatus.bind === 'tailscale' && !remoteStatus.tailscaleMissing
+                            ? tr('手机扫码直达（Tailscale 免令牌）', 'Scan to open directly (Tailscale trusted)')
+                            : tr('首次扫码配对（重启不掉线）', 'Scan once to pair (persists on restart)')}
+                      </span>
+                    </div>
+                  )}
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div>
+                      <p className="text-[0.71875rem] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                        {tr('访问地址', 'Access URL')}
+                      </p>
+                      <div className="mt-1 space-y-1">
+                        {remoteStatus.urls.map((u) => (
+                          <div key={u} className="flex items-center gap-1.5">
+                            <code className="selectable min-w-0 flex-1 truncate rounded-lg px-2 py-1 text-[0.75rem]" style={{ background: 'var(--bg-subtle)', color: 'var(--text-primary)' }}>
+                              {u}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => void copyRemoteText(u, tr('已复制访问地址', 'Copied access URL'))}
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg hover:bg-[var(--bg-subtle)]"
+                              style={{ color: 'var(--text-secondary)' }}
+                              title={tr('复制地址', 'Copy URL')}
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    {remoteStatus.token && (
+                      <div className="space-y-2">
+                        <div>
+                          <p className="text-[0.71875rem] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                            {tr('访问令牌', 'Access Token')}
+                          </p>
+                          <div className="mt-1 flex items-center gap-1.5">
+                            <code
+                              className="selectable min-w-0 flex-1 truncate rounded-lg px-2 py-1 text-[0.75rem]"
+                              style={{ background: 'var(--bg-subtle)', color: 'var(--text-primary)' }}
+                            >
+                              {showRemoteToken ? remoteStatus.token : '••••••••••••••••••••••••'}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => setShowRemoteToken((v) => !v)}
+                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[0.71875rem] hover:bg-[var(--bg-subtle)]"
+                              style={{ border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+                              title={showRemoteToken ? tr('隐藏令牌', 'Hide token') : tr('显示令牌', 'Show token')}
+                            >
+                              <KeyRound className="h-3 w-3" />
+                              <span>{showRemoteToken ? tr('隐藏', 'Hide') : tr('显示', 'Show')}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void copyRemoteText(remoteStatus.token!, tr('已复制访问令牌', 'Copied access token'))}
+                              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[0.71875rem] font-medium hover:bg-[var(--bg-subtle)]"
+                              style={{ border: '1px solid var(--border-subtle)', color: 'var(--accent)' }}
+                              title={tr('复制访问令牌', 'Copy access token')}
+                            >
+                              <Copy className="h-3 w-3" />
+                              <span>{tr('复制令牌', 'Copy Token')}</span>
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {remoteStatus.pairUrls?.[0] && (
+                            <button
+                              type="button"
+                              onClick={() => void copyRemoteText(remoteStatus.pairUrls[0], tr('已复制一键配对链接', 'Copied pairing link'))}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[0.71875rem] hover:bg-[var(--bg-subtle)]"
+                              style={{ border: '1px solid var(--border-subtle)', color: 'var(--accent)' }}
+                            >
+                              <ShieldCheck className="h-3 w-3" />
+                              <span>{tr('复制配对链接', 'Copy Pair Link')}</span>
+                            </button>
+                          )}
+                          {remoteStatus.urls?.[0] && (
+                            <button
+                              type="button"
+                              onClick={() => void copyRemoteText(`${remoteStatus.urls[0]}/?url=`, tr('已复制 iOS 快捷指令前缀', 'Copied iOS Shortcut URL prefix'))}
+                              className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[0.71875rem] hover:bg-[var(--bg-subtle)]"
+                              style={{ border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+                            >
+                              <Copy className="h-3 w-3" />
+                              <span>{tr('快捷指令 URL', 'Shortcut URL')}</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const cliCfg = JSON.stringify(
+                                {
+                                  port: remoteStatus.port || settings.remote_port || 8787,
+                                  token: remoteStatus.token,
+                                },
+                                null,
+                                2,
+                              );
+                              const pathHint =
+                                bootstrap?.platform === 'windows'
+                                  ? '%APPDATA%\\sift-cli\\config.json'
+                                  : '~/Library/Application Support/sift-cli/config.json (chmod 600)';
+                              void copyRemoteText(
+                                cliCfg,
+                                tr(`已复制 sift-cli 配置，请保存到 ${pathHint}`, `Copied sift-cli config — save to ${pathHint}`),
+                              );
+                            }}
+                            className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[0.71875rem] hover:bg-[var(--bg-subtle)]"
+                            style={{ border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
+                            title={tr(
+                              '复制 sift-cli 本机配置 JSON（需监听 127.0.0.1，如「仅本机」或「家庭局域网」模式）',
+                              'Copy sift-cli local config JSON (requires loopback listener such as Localhost or LAN mode)',
+                            )}
+                          >
+                            <Terminal className="h-3 w-3" />
+                            <span>{tr('复制 CLI 配置', 'Copy CLI Config')}</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={remoteBusy}
+                            onClick={() => void rotateRemoteToken()}
+                            className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[0.71875rem] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
+                            style={{ border: '1px solid var(--border-subtle)', color: 'var(--danger)' }}
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span>{tr('重置令牌', 'Rotate Token')}</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div>
             <label className="mb-1 block text-[0.75rem] font-medium" style={{ color: 'var(--text-secondary)' }}>
               {tr('网络代理（留空则自动跟随系统代理）', 'Network Proxy (leave blank to follow OS proxy)')}
             </label>
             <input
               type="text"
-              value={settings.proxy}
+              value={settings.proxy || ''}
               onChange={(e) => onUpdateSettings({ proxy: e.target.value })}
               placeholder={
                 bootstrap?.systemProxy
@@ -627,8 +1263,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
             />
             <p className="mt-1.5 text-[0.6875rem] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
-              {settings.proxy.trim()
-                ? tr(`当前生效：手动代理（${settings.proxy.trim()}）`, `Active: Custom proxy (${settings.proxy.trim()})`)
+              {(settings.proxy || '').trim()
+                ? tr(`当前生效：手动代理（${(settings.proxy || '').trim()}）`, `Active: Custom proxy (${(settings.proxy || '').trim()})`)
                 : bootstrap?.systemProxy
                   ? tr(`当前生效：自动跟随系统代理（${bootstrap.systemProxy}）`, `Active: OS proxy (${bootstrap.systemProxy})`)
                   : tr(
@@ -647,7 +1283,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 value={settings.cookie_mode}
                 onChange={(e) => onUpdateSettings({ cookie_mode: e.target.value })}
                 className="h-9 w-full rounded-xl px-2.5 text-[0.78125rem] outline-none"
-                style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
+                style={{ color: 'var(--text-primary)' }}
               >
                 {Object.entries(bootstrap?.optionLabels.cookieModes || {}).map(([k, v]) => (
                   <option key={k} value={k}>
@@ -665,7 +1301,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   value={settings.cookie_browser}
                   onChange={(e) => onUpdateSettings({ cookie_browser: e.target.value })}
                   className="h-9 w-full rounded-xl px-2.5 text-[0.78125rem] outline-none"
-                  style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
+                  style={{ color: 'var(--text-primary)' }}
                 >
                   {(bootstrap?.optionLabels.browsers || ['safari', 'chrome', 'edge', 'firefox']).map((b) => (
                     <option key={b} value={b}>
@@ -683,7 +1319,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </label>
             <input
               type="password"
-              value={settings.yt_api_key}
+              value={settings.yt_api_key || ''}
               onChange={(e) => onUpdateSettings({ yt_api_key: e.target.value })}
               placeholder={tr('留空则使用免密钥网页接口', 'Leave blank to use keyless web endpoint')}
               className="h-9 w-full rounded-xl px-3 text-[0.78125rem] outline-none"
@@ -693,7 +1329,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
       )}
 
-      {/* 4. Official App Updates & Runtime Info */}
+      {/* 4. Feishu & Telegram Bots (Desktop host control only) */}
+      {tab === 'bots' && isTauri() && <BotSettingsPanel open={open} onNotify={onNotify} />}
+
+      {/* 5. Official App Updates & Runtime Info */}
       {tab === 'core' && (
         <div className="space-y-4">
           {/* App Identity + Official Release Check */}

@@ -97,21 +97,71 @@ func RemoveOwnedFiles(primary, packageDir, downloadRoot string, owned []string, 
 		emptied = append(emptied, filepath.Dir(path))
 	}
 
-	// os.Remove only removes empty directories. Files such as .DS_Store
-	// might have been added by someone outside Sift.
+	// Clean up emptied directories up to packageDir. Ignore macOS/Windows Explorer
+	// metadata junk (.DS_Store, Thumbs.db, desktop.ini, AppleDouble ._*) so
+	// browsing a folder in Finder never leaves behind an empty package folder,
+	// while still preserving any directory containing real user files.
+	if packageDir != "" && len(emptied) == 0 {
+		pkgKey := downloadPathKey(packageDir)
+		inUse := false
+		for _, dir := range activeDirs {
+			if samePath(pkgKey, dir) || isWithinDir(pkgKey, dir) || isWithinDir(dir, pkgKey) {
+				inUse = true
+				break
+			}
+		}
+		if !inUse {
+			emptied = append(emptied, packageDir)
+		}
+	}
 	for _, dir := range emptied {
 		for packageDir != "" && IsSafeDeletionTarget(dir, downloadRoot) &&
 			(samePath(dir, packageDir) || isWithinDir(dir, packageDir)) {
 			if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 				break
 			}
-			if err := os.Remove(dir); err != nil {
+			if !removeDirIfEmptyOrOSJunk(dir) {
 				break
 			}
 			dir = filepath.Dir(dir)
 		}
 	}
 	return deleted, errors.Join(errs...)
+}
+
+func isOSMetadataJunkFile(name string) bool {
+	if strings.HasPrefix(name, "._") {
+		return true
+	}
+	switch strings.ToLower(name) {
+	case ".ds_store", "thumbs.db", "desktop.ini":
+		return true
+	default:
+		return false
+	}
+}
+
+func removeDirIfEmptyOrOSJunk(dir string) bool {
+	if err := os.Remove(dir); err == nil {
+		return true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !isOSMetadataJunkFile(ent.Name()) {
+			return false
+		}
+		info, lerr := ent.Info()
+		if lerr != nil || !info.Mode().IsRegular() {
+			return false
+		}
+	}
+	for _, ent := range entries {
+		_ = os.Remove(filepath.Join(dir, ent.Name()))
+	}
+	return os.Remove(dir) == nil
 }
 
 // RemainingOwnedFiles discards successful removals while keeping explicit

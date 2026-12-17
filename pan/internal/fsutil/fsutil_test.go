@@ -171,3 +171,49 @@ func TestRemoveOwnedFilesRetriesOnlyRemainingPaths(t *testing.T) {
 		t.Fatalf("用户后来放入的同名文件应保留：%s %v", content, err)
 	}
 }
+
+func TestRemoveOwnedFilesCleansOSMetadataEmptyPackageDir(t *testing.T) {
+	root := t.TempDir()
+	pkg := filepath.Join(root, BuildPackageDirName("小红书", "视频", "聪明的仙草"))
+	if err := os.MkdirAll(pkg, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vid := filepath.Join(pkg, "聪明的仙草.mp4")
+	dsStore := filepath.Join(pkg, ".DS_Store")
+	appleDouble := filepath.Join(pkg, "._聪明的仙草.mp4")
+	thumbsDB := filepath.Join(pkg, "Thumbs.db")
+	for _, p := range []string{vid, dsStore, appleDouble, thumbsDB} {
+		if err := os.WriteFile(p, []byte("junk"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	deleted, err := RemoveOwnedFiles(vid, pkg, root, []string{vid}, nil, os.Remove)
+	if err != nil || len(deleted) != 1 {
+		t.Fatalf("RemoveOwnedFiles failed: deleted=%v err=%v", deleted, err)
+	}
+	if _, err := os.Stat(pkg); !os.IsNotExist(err) {
+		t.Fatalf("package dir containing only OS junk should have been removed, stat err=%v", err)
+	}
+
+	// Real user file placed inside package dir must still protect the directory
+	pkgUser := filepath.Join(root, BuildPackageDirName("小红书", "视频", "含笔记"))
+	if err := os.MkdirAll(pkgUser, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	vid2 := filepath.Join(pkgUser, "video.mp4")
+	userNote := filepath.Join(pkgUser, "my-notes.txt")
+	_ = os.WriteFile(vid2, []byte("v"), 0o644)
+	_ = os.WriteFile(filepath.Join(pkgUser, ".DS_Store"), []byte("ds"), 0o644)
+	_ = os.WriteFile(userNote, []byte("keep me"), 0o644)
+
+	if _, err := RemoveOwnedFiles(vid2, pkgUser, root, []string{vid2}, nil, os.Remove); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(userNote); err != nil {
+		t.Fatalf("user file must be preserved: %v", err)
+	}
+	if _, err := os.Stat(pkgUser); err != nil {
+		t.Fatalf("package dir with user file must remain: %v", err)
+	}
+}

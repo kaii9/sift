@@ -39,6 +39,10 @@ mkdir -p "$RES_DIR"
 cp -a "pan/bin/sift-engine" "${RES_DIR}/sift-engine"
 chmod +x "${RES_DIR}/sift-engine"
 
+# 内置前端静态资源（供开启「手机远程网页访问 / PWA」时直接提供同款界面）
+rm -rf "${RES_DIR}/web"
+cp -a "desktop/dist" "${RES_DIR}/web"
+
 # 内置官方 onedir yt-dlp（无 Python 常驻进程，按需启动，约 0.28s 响应）
 cp -a "pan/bin/yt-dlp" "${RES_DIR}/yt-dlp"
 chmod +x "${RES_DIR}/yt-dlp/yt-dlp"

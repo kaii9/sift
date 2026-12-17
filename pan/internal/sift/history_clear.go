@@ -47,12 +47,18 @@ func (h *History) historyClearIDsLocked(scope HistoryScope) ([]int64, error) {
 }
 
 func (h *History) PreviewClear(scope HistoryScope) ([]int64, error) {
+	if scope.Category != "parses" && strings.TrimSpace(scope.Search) != "" {
+		h.SyncSubtitles()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.historyClearIDsLocked(scope)
 }
 
 func (h *History) ClearConfirmed(scope HistoryScope, confirmed []int64) (int64, error) {
+	if scope.Category != "parses" && strings.TrimSpace(scope.Search) != "" {
+		h.SyncSubtitles()
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if confirmed == nil {
@@ -85,7 +91,16 @@ func (h *History) ClearConfirmed(scope HistoryScope, confirmed []int64) (int64, 
 	for len(args) > 0 {
 		n := min(len(args), 500)
 		marks := strings.TrimSuffix(strings.Repeat("?,", n), ",")
-		result, err := tx.Exec("DELETE FROM "+table+" WHERE id IN ("+marks+")", args[:n]...)
+		chunk := args[:n]
+		if table == "downloads" {
+			if _, err := tx.Exec("DELETE FROM subtitle_cues WHERE history_id IN ("+marks+")", chunk...); err != nil {
+				return 0, err
+			}
+			if _, err := tx.Exec("DELETE FROM subtitle_files WHERE history_id IN ("+marks+")", chunk...); err != nil {
+				return 0, err
+			}
+		}
+		result, err := tx.Exec("DELETE FROM "+table+" WHERE id IN ("+marks+")", chunk...)
 		if err != nil {
 			return 0, err
 		}

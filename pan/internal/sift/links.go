@@ -182,7 +182,71 @@ func trimTrailingURLPunct(u string) string {
 	return u
 }
 
+var (
+	reGluedScheme     = regexp.MustCompile(`(?i)(https?://|magnet:\?)`)
+	redirectParamKeys = map[string]bool{
+		"url": true, "u": true, "next": true, "redirect": true, "redirect_uri": true,
+		"redirect_url": true, "target": true, "return": true, "return_url": true,
+		"continue": true, "goto": true, "link": true, "src": true, "ref": true, "callback": true,
+		"tr": true, "ws": true, "as": true, "xs": true,
+	}
+)
+
+// splitGluedLinks inserts whitespace before back-to-back pasted URLs such as
+// "https://youtube.com/...https://xiaohongshu.com/..." while preserving legitimate
+// query redirect parameters like "?url=https://...".
+func splitGluedLinks(text string) string {
+	locs := reGluedScheme.FindAllStringIndex(text, -1)
+	if len(locs) <= 1 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text) + len(locs))
+	last := 0
+	for _, loc := range locs {
+		pos := loc[0]
+		if pos > 0 && !isURLSeparatorByte(text[pos-1]) && !isRedirectParamValueStart(text, pos) {
+			b.WriteString(text[last:pos])
+			b.WriteByte(' ')
+			last = pos
+		}
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
+
+func isURLSeparatorByte(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\r', '"', '\'', '<', '>', '(', '[', '{', ',', ';':
+		return true
+	default:
+		return false
+	}
+}
+
+func isRedirectParamValueStart(text string, pos int) bool {
+	if pos <= 1 || text[pos-1] != '=' {
+		return false
+	}
+	// Walk backward to find the query parameter key right before '='.
+	// If there is another '=' before '?'/'&', this '=' is base64 padding (e.g. token=abc=https://...), NOT a key!
+	keyStart := pos - 1
+	for keyStart > 0 {
+		ch := text[keyStart-1]
+		if ch == '?' || ch == '&' {
+			key := strings.ToLower(text[keyStart : pos-1])
+			return redirectParamKeys[key]
+		}
+		if ch == '=' || ch == '/' || isURLSeparatorByte(ch) {
+			return false
+		}
+		keyStart--
+	}
+	return false
+}
+
 func ExtractURLs(text string) []string {
+	text = splitGluedLinks(text)
 	seen := map[string]bool{}
 	out := make([]string, 0, 8)
 	add := func(raw string) {
@@ -206,6 +270,7 @@ func ExtractURLs(text string) []string {
 }
 
 func DetectLinks(text string) DetectedLinks {
+	text = splitGluedLinks(text)
 	rawMagnets := reMagnet.FindAllString(text, -1)
 	seenMag := map[string]bool{}
 	magnets := []string{}

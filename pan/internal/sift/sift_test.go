@@ -504,3 +504,31 @@ func TestBatchExtractURLsAndLanguageSetting(t *testing.T) {
 		t.Fatalf("expected unsupported language to normalize to zh, got %q err=%v", normalized.Language, err)
 	}
 }
+
+func TestDetectLinksSplitsGluedURLs(t *testing.T) {
+	glued := "https://www.youtube.com/watch?v=mDYqT0_9VR4https://www.xiaohongshu.com/explore/6b00feb7000000002a02f0a5?xsec_token=ABCUWWr0uzjfUQqeaUorphCro-hv0gi15zbKx8H2zR7FQ=&xsec_source=pc_feed"
+	got := DetectLinks(glued)
+	if len(got.VideoURLs) != 2 || got.TotalCount != 2 {
+		t.Fatalf("expected 2 split video URLs, got %+v", got)
+	}
+	if got.VideoURLs[0] != "https://www.youtube.com/watch?v=mDYqT0_9VR4" {
+		t.Fatalf("bad first URL: %q", got.VideoURLs[0])
+	}
+	if got.VideoURLs[1] != "https://www.xiaohongshu.com/explore/6b00feb7000000002a02f0a5?xsec_token=ABCUWWr0uzjfUQqeaUorphCro-hv0gi15zbKx8H2zR7FQ=&xsec_source=pc_feed" {
+		t.Fatalf("bad second URL: %q", got.VideoURLs[1])
+	}
+
+	// Base64 '=' padding glued directly to next URL must also split cleanly
+	gluedBase64 := "https://www.xiaohongshu.com/explore/6b00feb7?xsec_token=abcR7FQ=https://www.youtube.com/watch?v=mDYqT0_9VR4"
+	got2 := DetectLinks(gluedBase64)
+	if len(got2.VideoURLs) != 2 || got2.VideoURLs[1] != "https://www.youtube.com/watch?v=mDYqT0_9VR4" {
+		t.Fatalf("base64-padded glued URLs failed to split: %+v", got2.VideoURLs)
+	}
+
+	// Legitimate redirect query parameter (?url=https://...) must stay intact as 1 URL
+	redir := "https://share.example.com/open?url=https://www.youtube.com/watch?v=mDYqT0_9VR4"
+	got3 := DetectLinks(redir)
+	if len(got3.VideoURLs) != 1 || got3.VideoURLs[0] != redir {
+		t.Fatalf("legitimate ?url= redirect should not be split: %+v", got3.VideoURLs)
+	}
+}

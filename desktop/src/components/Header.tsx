@@ -4,6 +4,7 @@ import {
   ArrowDownToLine,
   Library,
   Link2,
+  LogOut,
   PictureInPicture2,
   Pin,
   PinOff,
@@ -27,7 +28,45 @@ interface HeaderProps {
   onEnterMiniMode: () => void;
   onOpenAccounts: () => void;
   onOpenSettings: () => void;
+  onWebLogout?: () => void;
   isMac: boolean;
+  isWeb?: boolean;
+}
+
+type WindowControlsProps = Pick<HeaderProps, 'alwaysOnTop' | 'onToggleAlwaysOnTop'> & {
+  mini?: boolean;
+  onSwitchMode: () => void;
+};
+
+export function WindowControls({ mini = false, alwaysOnTop, onToggleAlwaysOnTop, onSwitchMode }: WindowControlsProps) {
+  const { tr } = useI18n();
+  const pinLabel = alwaysOnTop ? tr('取消窗口置顶', 'Unpin window') : tr('窗口置顶', 'Always on top');
+  const switchLabel = mini ? tr('还原完整窗口', 'Expand to full window') : tr('切换到小窗模式', 'Switch to Mini Mode');
+  const PinIcon = alwaysOnTop ? PinOff : Pin;
+  const buttonStyle = 'flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] text-[var(--text-secondary)]';
+  return (
+    <>
+      <button
+        type="button"
+        onClick={onToggleAlwaysOnTop}
+        aria-pressed={alwaysOnTop}
+        title={alwaysOnTop ? pinLabel : tr('窗口置顶（保持在最顶层）', 'Always on top')}
+        aria-label={pinLabel}
+        className={buttonStyle}
+        style={alwaysOnTop ? { background: 'var(--accent-soft)', color: 'var(--accent)' } : undefined}
+      >
+        <PinIcon aria-hidden="true" size={16} />
+      </button>
+      <button type="button" onClick={onSwitchMode} title={switchLabel} aria-label={switchLabel} className={buttonStyle}>
+        {mini ? (
+          <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M2 10V4h6M2 4l8 8M13 4h6a2 2 0 0 1 2 2v3M2 14v2a2 2 0 0 0 2 2h4" />
+            <rect x="12" y="13" width="10" height="7" rx="2" />
+          </svg>
+        ) : <PictureInPicture2 aria-hidden="true" size={16} />}
+      </button>
+    </>
+  );
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -41,7 +80,9 @@ export const Header: React.FC<HeaderProps> = ({
   onEnterMiniMode,
   onOpenAccounts,
   onOpenSettings,
+  onWebLogout,
   isMac,
+  isWeb = false,
 }) => {
   const { isEn, tr } = useI18n();
   const tabs: Array<{
@@ -56,11 +97,11 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header
-      data-tauri-drag-region
-      className="relative z-20 grid h-[68px] shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-4 pr-[30px] select-none"
+      data-tauri-drag-region="deep"
+      className="sift-header relative z-20 grid h-[60px] shrink-0 grid-cols-[1fr_auto] items-center gap-3 px-4 select-none sm:h-[68px] sm:grid-cols-[1fr_auto_1fr] sm:gap-4 sm:pr-[30px]"
       style={{
-        paddingLeft: isMac ? '82px' : '30px',
-        background: tab === 'capture' ? 'var(--qc-header-fade)' : 'transparent',
+        paddingLeft: !isWeb && isMac ? '82px' : undefined,
+        paddingTop: isWeb ? 'env(safe-area-inset-top)' : undefined,
       }}
     >
       {/* Left: Unchanged Sift metallic squircle icon + harmonized typography */}
@@ -100,8 +141,8 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       </div>
 
-      {/* Center: Clean Qingchuan primary navigation */}
-      <nav aria-label={tr('主导航', 'Primary navigation')} className="flex items-center gap-1.5">
+      {/* Center: Clean Qingchuan primary navigation (desktop/tablet; mobile uses bottom tab bar) */}
+      <nav aria-label={tr('主导航', 'Primary navigation')} className="hidden items-center gap-1.5 sm:flex">
         {tabs.map((item) => {
           const active = tab === item.id;
           const Icon = item.icon;
@@ -152,41 +193,15 @@ export const Header: React.FC<HeaderProps> = ({
         })}
       </nav>
 
-      {/* Right: Pin, Mini Mode, Accounts & Settings controls */}
-      <div className="flex items-center justify-end gap-1">
-        <button
-          type="button"
-          onClick={onToggleAlwaysOnTop}
-          aria-pressed={alwaysOnTop}
-          title={
-            alwaysOnTop
-              ? tr('取消窗口置顶', 'Unpin window')
-              : tr('窗口置顶（保持在最顶层）', 'Always on top')
-          }
-          aria-label={alwaysOnTop ? tr('取消窗口置顶', 'Unpin window') : tr('窗口置顶', 'Always on top')}
-          className="flex h-9 w-9 items-center justify-center rounded-[10px] transition-colors hover:bg-[var(--bg-subtle)]"
-          style={{
-            background: alwaysOnTop ? 'var(--accent-soft)' : 'transparent',
-            color: alwaysOnTop ? 'var(--accent)' : 'var(--text-secondary)',
-          }}
-        >
-          {alwaysOnTop ? (
-            <PinOff aria-hidden="true" className="h-[16px] w-[16px]" />
-          ) : (
-            <Pin aria-hidden="true" className="h-[16px] w-[16px]" />
-          )}
-        </button>
-
-        <button
-          type="button"
-          onClick={onEnterMiniMode}
-          title={tr('切换到小窗模式', 'Switch to Mini Mode')}
-          aria-label={tr('切换到小窗模式', 'Switch to Mini Mode')}
-          className="flex h-9 w-9 items-center justify-center rounded-[10px] transition-colors hover:bg-[var(--bg-subtle)]"
-          style={{ color: 'var(--text-secondary)' }}
-        >
-          <PictureInPicture2 aria-hidden="true" className="h-[16px] w-[16px]" />
-        </button>
+      {/* Right: Pin, Mini Mode (desktop only), Accounts, Settings & Web Logout controls */}
+      <div className="header-tools flex items-center justify-end gap-1">
+        {!isWeb && (
+          <WindowControls
+            alwaysOnTop={alwaysOnTop}
+            onToggleAlwaysOnTop={onToggleAlwaysOnTop}
+            onSwitchMode={onEnterMiniMode}
+          />
+        )}
 
         <button
           type="button"
@@ -231,6 +246,19 @@ export const Header: React.FC<HeaderProps> = ({
         >
           <SlidersHorizontal aria-hidden="true" className="h-[17px] w-[17px]" />
         </button>
+
+        {isWeb && onWebLogout && (
+          <button
+            type="button"
+            onClick={onWebLogout}
+            title={tr('退出当前远程会话', 'Sign out of remote session')}
+            aria-label={tr('退出远程会话', 'Sign out')}
+            className="flex h-9 w-9 items-center justify-center rounded-[10px] transition-colors hover:bg-[var(--bg-subtle)]"
+            style={{ color: 'var(--text-secondary)' }}
+          >
+            <LogOut aria-hidden="true" className="h-[16px] w-[16px]" />
+          </button>
+        )}
       </div>
     </header>
   );

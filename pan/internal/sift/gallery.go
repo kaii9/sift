@@ -1,6 +1,7 @@
 package sift
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -137,15 +139,17 @@ func buildGalleryOptions(res *NativeExtractResult) []QualityOption {
 func buildNativeVideoOptions(res *NativeExtractResult) []QualityOption {
 	var opts []QualityOption
 	for i, st := range res.Streams {
+		resVal := minPositive(st.Width, st.Height)
 		opts = append(opts, QualityOption{
-			Index:    len(opts),
-			Label:    st.Label,
-			Tag:      st.Tag,
-			Format:   fmt.Sprintf("native-stream:%d", i),
-			Kind:     "video",
-			Res:      minPositive(st.Width, st.Height),
-			Size:     st.Size,
-			SizeText: fmtBytes(st.Size),
+			Index:           len(opts),
+			Label:           st.Label,
+			Tag:             st.Tag,
+			Format:          fmt.Sprintf("native-stream:%d", i),
+			Kind:            "video",
+			Res:             resVal,
+			ResolutionKnown: resVal > 0,
+			Size:            st.Size,
+			SizeText:        fmtBytes(st.Size),
 		})
 	}
 	if res.BGM != nil {
@@ -586,6 +590,34 @@ func (m *MediaEngine) runDirectStreamTask(ctx context.Context, t *MediaTask, st 
 		return
 	}
 
+	wantsSection := len(t.Section) > 0
+	var secStart, secEnd float64
+	var ffBin string
+	if wantsSection {
+		if len(t.Section) != 2 ||
+			math.IsNaN(t.Section[0]) || math.IsNaN(t.Section[1]) ||
+			math.IsInf(t.Section[0], 0) || math.IsInf(t.Section[1], 0) ||
+			t.Section[0] < 0 || t.Section[1] <= t.Section[0] {
+			m.failTask(t, "无效的截取时间区间", "")
+			return
+		}
+		secStart, secEnd = t.Section[0], t.Section[1]
+		ffBin = m.findFFmpeg()
+		if ffBin == "" {
+			m.failTask(t, "原生流截取片段需要内置 FFmpeg，未找到 ffmpeg 工具", "")
+			return
+		}
+	}
+
+	// For section trims, stage the full untrimmed stream in .src.part (never dest/.part)
+	// so crash/restart recovery can never mistake the untrimmed download for the final clip.
+	downloadTarget := partial
+	srcPartial := ""
+	if wantsSection {
+		srcPartial = dest + ".src.part"
+		downloadTarget = srcPartial
+	}
+
 	cookies := LoadAllCookies(m.secrets, m.dataDir, t.extraCookies)
 	client := NewHTTPClient(s.Proxy, 0) // streaming download: bounded by context cancel
 	urls := append([]string{st.URL}, st.AltURLs...)
@@ -595,12 +627,15 @@ func (m *MediaEngine) runDirectStreamTask(ctx context.Context, t *MediaTask, st 
 		if strings.TrimSpace(u) == "" {
 			continue
 		}
-		dlErr = m.streamToFile(ctx, client, u, partial, st.Headers, cookies, t)
+		dlErr = m.streamToFile(ctx, client, u, downloadTarget, st.Headers, cookies, t)
 		if dlErr == nil || errors.Is(dlErr, context.Canceled) {
 			break
 		}
 	}
 	if m.checkTaskStopped(t) {
+		if wantsSection && t.stopReason == "cancel" {
+			_ = os.Remove(srcPartial)
+		}
 		return
 	}
 	if dlErr != nil {
@@ -611,6 +646,75 @@ func (m *MediaEngine) runDirectStreamTask(ctx context.Context, t *MediaTask, st 
 		m.failTask(t, "目标文件已存在或无法访问，续传文件已保留", "")
 		return
 	}
+
+	if wantsSection {
+		_, _, srcDur := ProbeVideoMedia(ctx, srcPartial)
+		if srcDur > 0 && secStart >= srcDur-0.05 {
+			_ = os.Remove(srcPartial)
+			m.failTask(t, fmt.Sprintf("截取起点 %.1fs 超出源媒体总时长 %.1fs", secStart, srcDur), "")
+			return
+		}
+		effDur := secEnd - secStart
+		if srcDur > 0 && secEnd > srcDur {
+			effDur = srcDur - secStart
+		}
+		if effDur <= 0.01 {
+			_ = os.Remove(srcPartial)
+			m.failTask(t, "截取区间时长过短，无法生成有效片段", "")
+			return
+		}
+
+		m.mu.Lock()
+		t.Status = "merging"
+		t.StatusText = statusTextMap["merging"]
+		t.Speed = 0
+		t.ETA = nil
+		t.Stage = "正在裁剪片段…"
+		t.Rev++
+		m.mu.Unlock()
+		m.emitTask(t, true)
+
+		clipTmp := filepath.Join(t.PackageDir, ".sift-clip-"+baseName+"."+ext)
+		_ = os.Remove(clipTmp)
+		rawErr, trimErr := trimNativeStreamFile(ctx, ffBin, srcPartial, clipTmp, ext, st.Kind == "audio", secStart, effDur, t.precise)
+		if m.checkTaskStopped(t) {
+			_ = os.Remove(clipTmp)
+			if t.stopReason == "cancel" {
+				_ = os.Remove(srcPartial)
+			}
+			return
+		}
+		if trimErr != nil {
+			_ = os.Remove(clipTmp)
+			m.failTask(t, "片段裁剪失败："+firstNonEmpty(trimTailLine(rawErr), trimErr.Error()), rawErr)
+			return
+		}
+		clipInfo, statErr := os.Lstat(clipTmp)
+		if statErr != nil || !clipInfo.Mode().IsRegular() || clipInfo.Size() == 0 {
+			_ = os.Remove(clipTmp)
+			m.failTask(t, "片段裁剪未生成有效输出文件", rawErr)
+			return
+		}
+		if _, _, outDur := ProbeVideoMedia(ctx, clipTmp); outDur > 0 {
+			if t.precise && math.Abs(outDur-effDur) > 0.5 {
+				_ = os.Remove(clipTmp)
+				m.failTask(t, fmt.Sprintf("精准裁剪输出时长异常（期望 %.2fs，实际 %.2fs）", effDur, outDur), rawErr)
+				return
+			}
+			if !t.precise && srcDur > 0 && effDur < srcDur-1.0 && outDur >= srcDur-0.05 {
+				_ = os.Remove(clipTmp)
+				m.failTask(t, fmt.Sprintf("快速裁剪未生效（源时长 %.2fs，输出 %.2fs），建议改用精准裁剪", srcDur, outDur), rawErr)
+				return
+			}
+		}
+		_ = os.Remove(partial)
+		if err := os.Rename(clipTmp, partial); err != nil {
+			_ = os.Remove(clipTmp)
+			m.failTask(t, "暂存裁剪片段失败："+err.Error(), err.Error())
+			return
+		}
+	}
+
 	info, err := os.Lstat(partial)
 	if err != nil || !info.Mode().IsRegular() {
 		m.failTask(t, "无法读取已下载的媒体内容", "")
@@ -630,6 +734,9 @@ func (m *MediaEngine) runDirectStreamTask(ctx context.Context, t *MediaTask, st 
 	if err := os.Rename(partial, dest); err != nil {
 		m.failTask(t, "保存文件失败："+err.Error(), err.Error())
 		return
+	}
+	if srcPartial != "" {
+		_ = os.Remove(srcPartial)
 	}
 
 	// Optional cover image alongside direct video
@@ -803,6 +910,27 @@ func (m *MediaEngine) checkTaskStopped(t *MediaTask) bool {
 
 func (m *MediaEngine) finishMediaTask(t *MediaTask, finalPath string, fsize int64, ctype string, count int, s Settings) {
 	m.mu.Lock()
+	cp := snapshotTaskLocked(t)
+	cp.Filepath = finalPath
+	if fsize > 0 {
+		cp.Total = fsize
+		cp.Downloaded = fsize
+	}
+	m.mu.Unlock()
+
+	var recID int64
+	var archiveErr error
+	if m.hist != nil {
+		recID, archiveErr = m.hist.AddRecordWithPackage(
+			cp.vkey, cp.Title, cp.Platform, cp.Uploader, cp.URL, cp.Quality, cp.Filepath, cp.PackageDir,
+			cp.Total, "video", count, cp.Thumbnail, ctype, mediaOwnedFiles(cp)...,
+		)
+	}
+	if archiveErr != nil {
+		m.emit("log", map[string]any{"level": "error", "message": "保存媒体历史失败：" + archiveErr.Error()})
+	}
+
+	m.mu.Lock()
 	t.Status = "done"
 	t.StatusText = statusTextMap["done"]
 	t.Progress = 1.0
@@ -815,24 +943,12 @@ func (m *MediaEngine) finishMediaTask(t *MediaTask, finalPath string, fsize int6
 		t.Total = fsize
 		t.Downloaded = fsize
 	}
-	t.Rev++
-	cp := snapshotTaskLocked(t)
-	m.mu.Unlock()
-
-	recID, archiveErr := m.hist.AddRecordWithPackage(
-		cp.vkey, cp.Title, cp.Platform, cp.Uploader, cp.URL, cp.Quality, cp.Filepath, cp.PackageDir,
-		cp.Total, "video", count, cp.Thumbnail, ctype, mediaOwnedFiles(cp)...,
-	)
 	if recID > 0 {
-		m.mu.Lock()
 		t.HistoryID = recID
-		cp.HistoryID = recID
-		t.Rev++
-		m.mu.Unlock()
 	}
-	if archiveErr != nil {
-		m.emit("log", map[string]any{"level": "error", "message": "保存媒体历史失败：" + archiveErr.Error()})
-	}
+	t.Rev++
+	cp = snapshotTaskLocked(t)
+	m.mu.Unlock()
 
 	m.emitTask(t, true)
 
@@ -902,4 +1018,75 @@ func downloadWithFallback(ctx context.Context, client *http.Client, urls []strin
 		lastErr = errors.New("无可用下载地址")
 	}
 	return 0, lastErr
+}
+
+func trimNativeStreamFile(
+	ctx context.Context,
+	ffBin, srcPath, outPath, ext string,
+	audioOnly bool,
+	start, dur float64,
+	precise bool,
+) (string, error) {
+	extLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(ext), "."))
+	args := []string{
+		"-y", "-hide_banner", "-loglevel", "error",
+		"-ss", fmt.Sprintf("%.3f", start),
+		"-i", srcPath,
+		"-t", fmt.Sprintf("%.3f", dur),
+	}
+	if audioOnly {
+		args = append(args, "-vn")
+		if !precise {
+			args = append(args, "-c:a", "copy")
+		} else {
+			switch extLow {
+			case "mp3":
+				args = append(args, "-c:a", "libmp3lame", "-q:a", "2")
+			case "flac":
+				args = append(args, "-c:a", "flac")
+			case "opus":
+				args = append(args, "-c:a", "libopus", "-b:a", "160k")
+			case "wav":
+				args = append(args, "-c:a", "pcm_s16le")
+			default:
+				args = append(args, "-c:a", "aac", "-b:a", "192k")
+			}
+		}
+		if extLow == "m4a" || extLow == "mp4" {
+			args = append(args, "-movflags", "+faststart")
+		}
+	} else {
+		args = append(args, "-map", "0:v:0?", "-map", "0:a:0?")
+		if !precise {
+			args = append(args, "-c", "copy")
+		} else if extLow == "webm" {
+			args = append(args, "-c:v", "libvpx", "-crf", "20", "-b:v", "1M", "-c:a", "libopus")
+		} else {
+			args = append(args,
+				"-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+				"-c:a", "aac", "-b:a", "192k",
+			)
+		}
+		if extLow == "mp4" || extLow == "m4v" || extLow == "mov" {
+			args = append(args, "-movflags", "+faststart")
+		}
+	}
+	args = append(args, outPath)
+
+	cmd := HideCmd(exec.CommandContext(ctx, ffBin, args...))
+	cmd.WaitDelay = time.Second
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	return strings.TrimSpace(errBuf.String()), err
+}
+
+func trimTailLine(raw string) string {
+	lines := strings.Split(strings.TrimSpace(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if s := strings.TrimSpace(lines[i]); s != "" {
+			return s
+		}
+	}
+	return ""
 }

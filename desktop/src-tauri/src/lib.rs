@@ -5,7 +5,9 @@ mod package_smoke;
 use serde_json::Value;
 use sidecar::{EngineHub, EngineStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tokio::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -21,8 +23,7 @@ struct AppState {
     close_to_tray: AtomicBool,
     window_shown: AtomicBool,
     always_on_top: AtomicBool,
-    mini_mode: AtomicBool,
-    saved_full_bounds: Mutex<Option<(PhysicalSize<u32>, PhysicalPosition<i32>)>>,
+    saved_full_bounds: Mutex<Option<WindowBounds>>,
 }
 
 fn reveal_window_once(app: &AppHandle) {
@@ -81,7 +82,7 @@ fn set_close_to_tray(state: State<'_, AppState>, enabled: bool) {
 }
 
 #[tauri::command]
-fn set_app_theme(app: AppHandle, theme: String) {
+fn set_app_theme(app: AppHandle, theme: String, canvas: tauri::window::Color) -> tauri::Result<()> {
     if let Some(win) = app.get_webview_window("main") {
         let target = match theme.as_str() {
             "light" => Some(Theme::Light),
@@ -89,7 +90,11 @@ fn set_app_theme(app: AppHandle, theme: String) {
             _ => None,
         };
         let _ = win.set_theme(target);
+        // Newly exposed pixels can precede WebKit's next paint while expanding.
+        // WebviewWindow updates both the host and the under-page background.
+        win.set_background_color(Some(canvas))?;
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -111,51 +116,117 @@ fn set_always_on_top(
     Err("main window not available".to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WindowBounds {
+    size: PhysicalSize<u32>,
+    position: PhysicalPosition<i32>,
+}
+
+impl WindowBounds {
+    fn read(win: &tauri::WebviewWindow) -> tauri::Result<Self> {
+        Ok(Self {
+            size: win.inner_size()?,
+            position: win.outer_position()?,
+        })
+    }
+
+    fn interpolate(self, target: Self, t: f64) -> Self {
+        // Smoothstep eases both ends without overshooting the minimum size.
+        let progress = t * t * (3.0 - 2.0 * t);
+        let mix = |a: f64, b: f64| (a + (b - a) * progress).round();
+        Self {
+            size: PhysicalSize::new(
+                mix(self.size.width.into(), target.size.width.into()) as u32,
+                mix(self.size.height.into(), target.size.height.into()) as u32,
+            ),
+            position: PhysicalPosition::new(
+                mix(self.position.x.into(), target.position.x.into()) as i32,
+                mix(self.position.y.into(), target.position.y.into()) as i32,
+            ),
+        }
+    }
+}
+
+async fn resize_window(
+    win: &tauri::WebviewWindow,
+    start: WindowBounds,
+    target: WindowBounds,
+    animate: bool,
+) -> tauri::Result<()> {
+    const DURATION: Duration = Duration::from_millis(280);
+    let mut last = start;
+    if animate && start != target {
+        let began = Instant::now();
+        let mut frames = tokio::time::interval(Duration::from_millis(16));
+        frames.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            frames.tick().await;
+            let elapsed = began.elapsed();
+            if elapsed >= DURATION {
+                break;
+            }
+            let frame = start.interpolate(target, elapsed.as_secs_f64() / DURATION.as_secs_f64());
+            if frame.size != last.size {
+                win.set_size(frame.size)?;
+            }
+            if frame.position != last.position {
+                win.set_position(frame.position)?;
+            }
+            last = frame;
+        }
+    }
+    win.set_size(target.size)?;
+    if start.position != target.position {
+        win.set_position(target.position)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
-fn set_mini_mode(
+async fn set_mini_mode(
     app: AppHandle,
     state: State<'_, AppState>,
     enabled: bool,
+    animate: Option<bool>,
 ) -> Result<bool, String> {
     let win = app
         .get_webview_window("main")
         .ok_or_else(|| "main window not available".to_string())?;
 
-    let was_mini = state.mini_mode.load(Ordering::Relaxed);
-    if enabled == was_mini {
+    // A saved frame identifies mini mode. Serialize switches so the return
+    // frame can never be replaced by an intermediate animation frame.
+    let mut saved = state.saved_full_bounds.lock().await;
+    if enabled == saved.is_some() {
         return Ok(enabled);
     }
-
-    if enabled {
-        // Save full-mode inner size + outer position before shrinking
-        if let (Ok(size), Ok(pos)) = (win.inner_size(), win.outer_position()) {
-            if let Ok(mut guard) = state.saved_full_bounds.lock() {
-                *guard = Some((size, pos));
-            }
-        }
-        let _ = win.unmaximize();
-        win.set_min_size(Some(LogicalSize::new(380.0, 320.0)))
-            .map_err(|e| e.to_string())?;
-        win.set_size(LogicalSize::new(430.0, 480.0))
-            .map_err(|e| e.to_string())?;
-        state.mini_mode.store(true, Ordering::Relaxed);
+    let full_min = LogicalSize::new(840.0, 560.0);
+    let mini_min = LogicalSize::new(380.0, 320.0);
+    let original = WindowBounds::read(&win).map_err(|e| e.to_string())?;
+    let (start, target) = if let Some(full) = *saved {
+        (original, full)
     } else {
-        win.set_min_size(Some(LogicalSize::new(840.0, 560.0)))
-            .map_err(|e| e.to_string())?;
-        let restored = state
-            .saved_full_bounds
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-        if let Some((size, pos)) = restored {
-            let _ = win.set_size(size);
-            let _ = win.set_position(pos);
-        } else {
-            let _ = win.set_size(LogicalSize::new(1274.0, 720.0));
-            let _ = win.center();
-        }
-        state.mini_mode.store(false, Ordering::Relaxed);
+        let scale = win.scale_factor().map_err(|e| e.to_string())?;
+        win.unmaximize().map_err(|e| e.to_string())?;
+        let start = WindowBounds::read(&win).map_err(|e| e.to_string())?;
+        let mini = WindowBounds {
+            size: LogicalSize::new(430.0, 480.0).to_physical(scale),
+            position: start.position,
+        };
+        win.set_min_size(Some(mini_min)).map_err(|e| e.to_string())?;
+        (start, mini)
+    };
+
+    // Keep the smaller constraint until expansion finishes to avoid a jump.
+    let result = resize_window(&win, start, target, animate.unwrap_or(true))
+        .await
+        .and_then(|_| if enabled { Ok(()) } else { win.set_min_size(Some(full_min)) });
+    if let Err(error) = result {
+        let _ = win.set_min_size(Some(if enabled { full_min } else { mini_min }));
+        let _ = win.set_size(original.size);
+        let _ = win.set_position(original.position);
+        return Err(error.to_string());
     }
+    *saved = enabled.then_some(original);
     Ok(enabled)
 }
 
@@ -258,7 +329,6 @@ pub fn run() {
                 close_to_tray: AtomicBool::new(true),
                 window_shown: AtomicBool::new(false),
                 always_on_top: AtomicBool::new(false),
-                mini_mode: AtomicBool::new(false),
                 saved_full_bounds: Mutex::new(None),
             });
 

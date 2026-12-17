@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef } from 'react';
 import { X } from 'lucide-react';
 import { useI18n } from '../lib/i18n';
+import { registerOpenDialog, unregisterOpenDialog } from '../lib/modalLayer';
 
 interface ModalDialogProps {
   open: boolean;
@@ -44,21 +45,29 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
         dialog.returnValue = '';
         dialog.showModal();
       }
+      registerOpenDialog(dialog);
     } else if (dialog.open) {
+      unregisterOpenDialog(dialog);
       dialog.close();
     }
     return () => {
+      unregisterOpenDialog(dialog);
       if (dialog.open) dialog.close();
     };
   }, [open]);
 
   const handleClose = () => {
+    if (ref.current) unregisterOpenDialog(ref.current);
     if (!ref.current?.open) onClose();
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDialogElement>) => {
     const dialog = ref.current;
     if (!dialog) return;
+    if ((e.target as HTMLElement | null)?.closest?.('[data-sift-toast-root]')) {
+      pointerDownOutside.current = false;
+      return;
+    }
     const r = dialog.getBoundingClientRect();
     pointerDownOutside.current =
       e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
@@ -66,6 +75,10 @@ export const ModalDialog: React.FC<ModalDialogProps> = ({
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDialogElement>) => {
     const dialog = ref.current;
+    if ((e.target as HTMLElement | null)?.closest?.('[data-sift-toast-root]')) {
+      pointerDownOutside.current = false;
+      return;
+    }
     if (pointerDownOutside.current && dialog) {
       const r = dialog.getBoundingClientRect();
       const outside =

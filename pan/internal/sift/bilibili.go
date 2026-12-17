@@ -54,13 +54,21 @@ type biliSource struct {
 }
 
 type BilibiliService struct {
-	dataDir  string
-	secrets  *SecretStore
-	settings *SettingsStore
+	dataDir    string
+	secrets    *SecretStore
+	settings   *SettingsStore
+	apiBaseURL string // optional override for tests; defaults to https://api.bilibili.com
 
 	mu  sync.Mutex
 	seq atomic.Int64
 	qrs map[string]*biliQRSession
+}
+
+func (b *BilibiliService) apiBase() string {
+	if b != nil && strings.TrimSpace(b.apiBaseURL) != "" {
+		return strings.TrimRight(strings.TrimSpace(b.apiBaseURL), "/")
+	}
+	return "https://api.bilibili.com"
 }
 
 func NewBilibiliService(dataDir string, secrets *SecretStore, settings *SettingsStore) *BilibiliService {
@@ -804,4 +812,331 @@ func fmtASSTime(sec float64) string {
 	s := cs / 100
 	cs %= 100
 	return fmt.Sprintf("%d:%02d:%02d.%02d", h, m, s, cs)
+}
+
+// ---------------------------------------------------------------- Bilibili WBI + Native Subtitle SRT
+
+var biliWbiMixinTab = []int{
+	46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+	27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+	37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+	22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+}
+
+func biliWbiMixinKey(imgURL, subURL string) string {
+	keyPart := func(u string) string {
+		if idx := strings.LastIndex(u, "/"); idx >= 0 {
+			u = u[idx+1:]
+		}
+		if dot := strings.Index(u, "."); dot >= 0 {
+			u = u[:dot]
+		}
+		return u
+	}
+	raw := keyPart(imgURL) + keyPart(subURL)
+	if len(raw) == 0 {
+		return ""
+	}
+	var out strings.Builder
+	out.Grow(32)
+	for _, idx := range biliWbiMixinTab {
+		if idx < len(raw) {
+			out.WriteByte(raw[idx])
+			if out.Len() >= 32 {
+				break
+			}
+		}
+	}
+	return out.String()
+}
+
+func biliSignWbiQuery(params map[string]string, mixinKey string, nowUnix int64) string {
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
+	vals := url.Values{}
+	filterChars := strings.NewReplacer("!", "", "'", "", "(", "", ")", "", "*", "")
+	for k, v := range params {
+		vals.Set(k, filterChars.Replace(v))
+	}
+	vals.Set("wts", strconv.FormatInt(nowUnix, 10))
+	encoded := strings.ReplaceAll(vals.Encode(), "+", "%20")
+	sum := md5.Sum([]byte(encoded + mixinKey))
+	return encoded + "&w_rid=" + hex.EncodeToString(sum[:])
+}
+
+type biliSubtitleTrack struct {
+	Lan         string `json:"lan"`
+	LanDoc      string `json:"lan_doc"`
+	SubtitleURL string `json:"subtitle_url"`
+}
+
+func isBiliChineseLan(lan string) bool {
+	l := strings.ToLower(strings.TrimSpace(lan))
+	return strings.HasPrefix(l, "zh") || l == "ai-zh" || l == "cn" || l == "chs" || l == "cht"
+}
+
+func isBiliEnglishLan(lan string) bool {
+	l := strings.ToLower(strings.TrimSpace(lan))
+	return l == "en" || strings.HasPrefix(l, "en-") || strings.HasPrefix(l, "en_") || l == "ai-en"
+}
+
+func selectBiliSubtitleTracks(tracks []biliSubtitleTrack, mode string) []biliSubtitleTrack {
+	valid := make([]biliSubtitleTrack, 0, len(tracks))
+	for _, tr := range tracks {
+		if strings.TrimSpace(tr.SubtitleURL) != "" {
+			valid = append(valid, tr)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	if mode == "all" {
+		return valid
+	}
+	var chosen []biliSubtitleTrack
+	for _, tr := range valid {
+		if mode == "zh" {
+			if isBiliChineseLan(tr.Lan) {
+				chosen = append(chosen, tr)
+			}
+		} else {
+			if isBiliChineseLan(tr.Lan) || isBiliEnglishLan(tr.Lan) {
+				chosen = append(chosen, tr)
+			}
+		}
+	}
+	if len(chosen) == 0 {
+		return valid[:1]
+	}
+	return chosen
+}
+
+func biliSubtitleJSONToSRT(raw []byte) (string, int, error) {
+	var payload struct {
+		Body []struct {
+			From    float64 `json:"from"`
+			To      float64 `json:"to"`
+			Content string  `json:"content"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", 0, err
+	}
+	cues := make([]SubtitleCue, 0, len(payload.Body))
+	for _, item := range payload.Body {
+		text := strings.TrimSpace(item.Content)
+		if text == "" {
+			continue
+		}
+		start := item.From
+		if start < 0 {
+			start = 0
+		}
+		end := item.To
+		if end <= start {
+			end = start + 0.2
+		}
+		startMS := int64(start*1000 + 0.5)
+		endMS := int64(end*1000 + 0.5)
+		if endMS <= startMS {
+			endMS = startMS + 200
+		}
+		cues = append(cues, SubtitleCue{StartMS: startMS, EndMS: endMS, Text: text})
+	}
+	if len(cues) == 0 {
+		return "", 0, nil
+	}
+	return FormatSRT(cues), len(cues), nil
+}
+
+func sanitizeBiliSubLan(lan string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(lan) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	if b.Len() == 0 {
+		return "sub"
+	}
+	return b.String()
+}
+
+// SaveSubtitlesSRT fetches Bilibili uploader or AI closed-caption subtitles via Bilibili's
+// player/wbi/v2 API and writes standard .srt files alongside videoPath.
+func (b *BilibiliService) SaveSubtitlesSRT(
+	ctx context.Context,
+	pageURL string,
+	cid int64,
+	videoPath, subLangMode, proxyStr string,
+	extraCookies ...NetscapeCookie,
+) (saved []string, needsLogin bool, err error) {
+	bvid := ""
+	if m := reBVID.FindStringSubmatch(pageURL); len(m) == 2 {
+		bvid = m[1]
+	}
+	if bvid == "" && cid <= 0 {
+		return nil, false, nil
+	}
+
+	client := NewHTTPClient(proxyStr, 15*time.Second)
+	var cookies []NetscapeCookie
+	if b != nil {
+		cookies = append(cookies, b.LoadCookies()...)
+	}
+	cookies = append(cookies, extraCookies...)
+	ck := CookieHeaderForURL(cookies, "https://api.bilibili.com/")
+	hasAuthCookie := strings.Contains(strings.ToUpper(ck), "SESSDATA=")
+	base := b.apiBase()
+
+	doGet := func(targetURL string, withCookies bool) ([]byte, int, error) {
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if rerr != nil {
+			return nil, 0, rerr
+		}
+		req.Header.Set("User-Agent", browserUA)
+		req.Header.Set("Referer", "https://www.bilibili.com/")
+		if withCookies && ck != "" {
+			req.Header.Set("Cookie", ck)
+		}
+		resp, derr := client.Do(req)
+		if derr != nil {
+			return nil, 0, derr
+		}
+		defer resp.Body.Close()
+		var reader io.Reader = resp.Body
+		switch strings.ToLower(resp.Header.Get("Content-Encoding")) {
+		case "gzip":
+			if gr, gerr := gzip.NewReader(resp.Body); gerr == nil {
+				defer gr.Close()
+				reader = gr
+			}
+		case "deflate":
+			fr := flate.NewReader(resp.Body)
+			defer fr.Close()
+			reader = fr
+		}
+		data, rerr := io.ReadAll(io.LimitReader(reader, 8<<20))
+		return data, resp.StatusCode, rerr
+	}
+
+	// Resolve CID from BVID if unknown (respecting ?p=N multi-part index).
+	if cid <= 0 && bvid != "" {
+		if body, code, gerr := doGet(base+"/x/web-interface/view?bvid="+url.QueryEscape(bvid), true); gerr == nil && code == http.StatusOK {
+			var view struct {
+				Data struct {
+					CID   int64 `json:"cid"`
+					Pages []struct {
+						Page int   `json:"page"`
+						CID  int64 `json:"cid"`
+					} `json:"pages"`
+				} `json:"data"`
+			}
+			if json.Unmarshal(body, &view) == nil {
+				cid = view.Data.CID
+				if u, perr := url.Parse(pageURL); perr == nil {
+					if pNum, aerr := strconv.Atoi(u.Query().Get("p")); aerr == nil && pNum >= 1 {
+						for _, pg := range view.Data.Pages {
+							if pg.Page == pNum && pg.CID > 0 {
+								cid = pg.CID
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if cid <= 0 {
+		return nil, !hasAuthCookie, nil
+	}
+
+	// Fetch WBI keys from /x/web-interface/nav for signed /x/player/wbi/v2 request.
+	mixinKey := ""
+	if navBytes, code, gerr := doGet(base+"/x/web-interface/nav", true); gerr == nil && code == http.StatusOK {
+		var nav struct {
+			Data struct {
+				WbiImg struct {
+					ImgURL string `json:"img_url"`
+					SubURL string `json:"sub_url"`
+				} `json:"wbi_img"`
+			} `json:"data"`
+		}
+		if json.Unmarshal(navBytes, &nav) == nil {
+			mixinKey = biliWbiMixinKey(nav.Data.WbiImg.ImgURL, nav.Data.WbiImg.SubURL)
+		}
+	}
+
+	playerParams := map[string]string{"cid": strconv.FormatInt(cid, 10)}
+	if bvid != "" {
+		playerParams["bvid"] = bvid
+	}
+	var playerURL string
+	if mixinKey != "" {
+		playerURL = base + "/x/player/wbi/v2?" + biliSignWbiQuery(playerParams, mixinKey, time.Now().Unix())
+	} else {
+		q := url.Values{}
+		for k, v := range playerParams {
+			q.Set(k, v)
+		}
+		playerURL = base + "/x/player/v2?" + q.Encode()
+	}
+
+	body, code, gerr := doGet(playerURL, true)
+	if gerr != nil {
+		return nil, false, gerr
+	}
+	if code != http.StatusOK {
+		return nil, !hasAuthCookie, fmt.Errorf("bilibili player api HTTP %d", code)
+	}
+	var player struct {
+		Code int `json:"code"`
+		Data struct {
+			NeedLoginSubtitle bool `json:"need_login_subtitle"`
+			Subtitle          struct {
+				Subtitles []biliSubtitleTrack `json:"subtitles"`
+			} `json:"subtitle"`
+		} `json:"data"`
+	}
+	if uerr := json.Unmarshal(body, &player); uerr != nil {
+		return nil, false, uerr
+	}
+
+	tracks := selectBiliSubtitleTracks(player.Data.Subtitle.Subtitles, subLangMode)
+	if len(tracks) == 0 {
+		if player.Data.NeedLoginSubtitle || !hasAuthCookie {
+			return nil, true, nil
+		}
+		return nil, false, nil
+	}
+
+	stem := strings.TrimSuffix(videoPath, filepath.Ext(videoPath))
+	seenLan := map[string]bool{}
+	for _, tr := range tracks {
+		lan := sanitizeBiliSubLan(tr.Lan)
+		if seenLan[lan] {
+			continue
+		}
+		seenLan[lan] = true
+
+		subURL := strings.TrimSpace(tr.SubtitleURL)
+		if strings.HasPrefix(subURL, "//") {
+			subURL = "https:" + subURL
+		}
+		subData, scode, serr := doGet(subURL, false)
+		if serr != nil || scode != http.StatusOK || len(subData) == 0 {
+			continue
+		}
+		srtText, count, cerr := biliSubtitleJSONToSRT(subData)
+		if cerr != nil || count == 0 {
+			continue
+		}
+		outPath := stem + "." + lan + ".srt"
+		if werr := os.WriteFile(outPath, []byte(srtText), 0o644); werr != nil {
+			continue
+		}
+		saved = append(saved, outPath)
+	}
+	return saved, false, nil
 }

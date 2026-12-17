@@ -1,0 +1,28 @@
+{
+  "name": "Sift · 析流",
+  "short_name": "Sift",
+  "description": "跨平台媒体、图文、网盘与 BT 下载助手",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0C192B",
+  "theme_color": "#2155A3",
+  "icons": [
+    {
+      "src": "/sift-icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ],
+  "share_target": {
+    "action": "/",
+    "method": "GET",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url"
+    }
+  }
+}

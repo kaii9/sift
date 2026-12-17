@@ -44,48 +44,52 @@ func DefaultDownloadDir() string {
 
 // Settings mirrors config.json 1:1 for seamless compatibility with existing user preferences.
 type Settings struct {
-	DownloadDir        string         `json:"download_dir"`
-	MaxConcurrent      int            `json:"max_concurrent"`
-	FragmentThreads    int            `json:"fragment_threads"`
-	Connections        int            `json:"connections"`
-	FilenameTemplate   string         `json:"filename_template"`
-	CodecPreference    string         `json:"codec_preference"`
-	Proxy              string         `json:"proxy"`
-	CookieMode         string         `json:"cookie_mode"`
-	CookieBrowser      string         `json:"cookie_browser"`
-	CookieFile         string         `json:"cookie_file"`
-	AutoParseClipboard bool           `json:"auto_parse_clipboard"`
-	SaveCover          bool           `json:"save_cover"`
-	EmbedCover         bool           `json:"embed_cover"`
-	Subfolder          string         `json:"subfolder"`
-	NotifyDone         bool           `json:"notify_done"`
-	NotifySound        bool           `json:"notify_sound"`
-	OpenDirWhenDone    bool           `json:"open_dir_when_done"`
-	SaveDanmaku        bool           `json:"save_danmaku"`
-	BurnDanmaku        bool           `json:"burn_danmaku"`
-	DanmakuFPS         int            `json:"danmaku_fps"`
-	Danmaku4K60        bool           `json:"danmaku_4k_60"`
-	KeepOriginal       bool           `json:"keep_original"`
-	CloseToTray        bool           `json:"close_to_tray"`
-	TrayHintShown      bool           `json:"tray_hint_shown"`
-	Hotkey             string         `json:"hotkey"`
-	CheckCoreUpdate    bool           `json:"check_core_update"`
-	AutoCoreUpdate     bool           `json:"auto_core_update"`
-	CoreChannel        string         `json:"core_channel"`
-	ShowHDR            bool           `json:"show_hdr"`
-	CloudUpload        bool           `json:"cloud_upload"`
-	CloudKeepLocal     bool           `json:"cloud_keep_local"`
-	CheckAppUpdate     bool           `json:"check_app_update"`
-	SkipAppVersion     string         `json:"skip_app_version"`
-	SaveSubs           bool           `json:"save_subs"`
-	SubLangs           string         `json:"sub_langs"`
-	YtAPIKey           string         `json:"yt_api_key"`
-	FontScale          int            `json:"font_scale"`
-	DarkOLED           bool           `json:"dark_oled"`
-	Theme              string         `json:"theme"`
-	Language           string         `json:"language"`
-	Preset             string         `json:"preset"`
-	Extra              map[string]any `json:"extra"`
+	DownloadDir          string         `json:"download_dir"`
+	MaxConcurrent        int            `json:"max_concurrent"`
+	FragmentThreads      int            `json:"fragment_threads"`
+	Connections          int            `json:"connections"`
+	FilenameTemplate     string         `json:"filename_template"`
+	CodecPreference      string         `json:"codec_preference"`
+	Proxy                string         `json:"proxy"`
+	CookieMode           string         `json:"cookie_mode"`
+	CookieBrowser        string         `json:"cookie_browser"`
+	CookieFile           string         `json:"cookie_file"`
+	AutoParseClipboard   bool           `json:"auto_parse_clipboard"`
+	SaveCover            bool           `json:"save_cover"`
+	EmbedCover           bool           `json:"embed_cover"`
+	Subfolder            string         `json:"subfolder"`
+	NotifyDone           bool           `json:"notify_done"`
+	NotifySound          bool           `json:"notify_sound"`
+	OpenDirWhenDone      bool           `json:"open_dir_when_done"`
+	SaveDanmaku          bool           `json:"save_danmaku"`
+	BurnDanmaku          bool           `json:"burn_danmaku"`
+	DanmakuFPS           int            `json:"danmaku_fps"`
+	Danmaku4K60          bool           `json:"danmaku_4k_60"`
+	KeepOriginal         bool           `json:"keep_original"`
+	CloseToTray          bool           `json:"close_to_tray"`
+	TrayHintShown        bool           `json:"tray_hint_shown"`
+	Hotkey               string         `json:"hotkey"`
+	CheckCoreUpdate      bool           `json:"check_core_update"`
+	AutoCoreUpdate       bool           `json:"auto_core_update"`
+	CoreChannel          string         `json:"core_channel"`
+	ShowHDR              bool           `json:"show_hdr"`
+	CloudUpload          bool           `json:"cloud_upload"`
+	CloudKeepLocal       bool           `json:"cloud_keep_local"`
+	CheckAppUpdate       bool           `json:"check_app_update"`
+	SkipAppVersion       string         `json:"skip_app_version"`
+	SaveSubs             bool           `json:"save_subs"`
+	SubLangs             string         `json:"sub_langs"`
+	YtAPIKey             string         `json:"yt_api_key"`
+	FontScale            int            `json:"font_scale"`
+	DarkOLED             bool           `json:"dark_oled"`
+	Theme                string         `json:"theme"`
+	Language             string         `json:"language"`
+	Preset               string         `json:"preset"`
+	RemoteEnabled        bool           `json:"remote_enabled"`
+	RemoteBind           string         `json:"remote_bind"`
+	RemotePort           int            `json:"remote_port"`
+	RemoteTrustTailscale bool           `json:"remote_trust_tailscale"`
+	Extra                map[string]any `json:"extra"`
 }
 
 func DefaultSettings() Settings {
@@ -94,41 +98,45 @@ func DefaultSettings() Settings {
 		hotkey = "Ctrl+Option+D"
 	}
 	return Settings{
-		DownloadDir:        DefaultDownloadDir(),
-		MaxConcurrent:      3,
-		FragmentThreads:    4,
-		Connections:        8,
-		FilenameTemplate:   "title_quality",
-		CodecPreference:    "compat",
-		CookieMode:         "none",
-		CookieBrowser:      "firefox",
-		AutoParseClipboard: true,
-		SaveCover:          false,
-		EmbedCover:         true,
-		Subfolder:          "none",
-		NotifyDone:         true,
-		NotifySound:        true,
-		OpenDirWhenDone:    false,
-		SaveDanmaku:        true,
-		BurnDanmaku:        true,
-		DanmakuFPS:         60,
-		Danmaku4K60:        true,
-		KeepOriginal:       false,
-		CloseToTray:        true,
-		Hotkey:             hotkey,
-		CoreChannel:        "stable",
-		ShowHDR:            true,
-		CloudUpload:        false,
-		CloudKeepLocal:     true,
-		CheckAppUpdate:     true,
-		SaveSubs:           true,
-		SubLangs:           "zh_orig",
-		FontScale:          100,
-		DarkOLED:           false,
-		Theme:              "system",
-		Language:           "zh",
-		Preset:             "pick",
-		Extra:              map[string]any{},
+		DownloadDir:          DefaultDownloadDir(),
+		MaxConcurrent:        3,
+		FragmentThreads:      4,
+		Connections:          8,
+		FilenameTemplate:     "title_quality",
+		CodecPreference:      "compat",
+		CookieMode:           "none",
+		CookieBrowser:        "firefox",
+		AutoParseClipboard:   true,
+		SaveCover:            false,
+		EmbedCover:           true,
+		Subfolder:            "none",
+		NotifyDone:           true,
+		NotifySound:          true,
+		OpenDirWhenDone:      false,
+		SaveDanmaku:          true,
+		BurnDanmaku:          true,
+		DanmakuFPS:           60,
+		Danmaku4K60:          true,
+		KeepOriginal:         false,
+		CloseToTray:          true,
+		Hotkey:               hotkey,
+		CoreChannel:          "stable",
+		ShowHDR:              true,
+		CloudUpload:          false,
+		CloudKeepLocal:       true,
+		CheckAppUpdate:       true,
+		SaveSubs:             true,
+		SubLangs:             "zh_orig",
+		FontScale:            100,
+		DarkOLED:             false,
+		Theme:                "system",
+		Language:             "zh",
+		Preset:               "pick",
+		RemoteEnabled:        false,
+		RemoteBind:           "tailscale",
+		RemotePort:           8787,
+		RemoteTrustTailscale: false,
+		Extra:                map[string]any{},
 	}
 }
 
@@ -196,6 +204,14 @@ func (s *Settings) normalize() {
 	}
 	if s.Preset == "" {
 		s.Preset = "pick"
+	}
+	switch s.RemoteBind {
+	case "tailscale", "lan", "cloudflare", "localhost":
+	default:
+		s.RemoteBind = "tailscale"
+	}
+	if s.RemotePort < 1024 || s.RemotePort > 65535 {
+		s.RemotePort = 8787
 	}
 	if s.Extra == nil {
 		s.Extra = map[string]any{}

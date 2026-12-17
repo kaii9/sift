@@ -15,6 +15,7 @@ import {
   FileX2,
   Folder,
   FolderOpen,
+  Headphones,
   Image as ImageIcon,
   Layers,
   Loader2,
@@ -29,11 +30,22 @@ import {
 } from 'lucide-react';
 import type { AppSettings, ContentType, HistoryRow, MediaTask, ParsedVideo } from '../types';
 import { LIST_ITEM_VARIANTS, SPRING_SMOOTH, SPRING_SNAPPY } from '../lib/motion';
-import { countTextLinks, formatBytes, formatDuration, formatEta, formatRelativeTime, formatSpeed } from '../lib/format';
+import {
+  classifyPreviewLinks,
+  countTextLinks,
+  formatBytes,
+  formatDuration,
+  formatEta,
+  formatRelativeTime,
+  formatSpeed,
+  shortLinkName,
+} from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import { pickDirectory, pickFile } from '../lib/ipc';
 import { formatShortDir, type RecentTaskSummary } from '../lib/tasks';
+import { CopyLinkButton } from './CopyLinkButton';
 import { ContentTypeBadge, MediaThumb } from './MediaThumb';
+import { audioPresets, videoPresets, formatLabel, ResultActions, ResultCheckbox, type ResultSelection } from './ResultSelection';
 import { TitleTooltip } from './TitleTooltip';
 import type { LibraryFilter } from './LibraryView';
 
@@ -76,6 +88,7 @@ interface CaptureViewProps {
   onSelectRecentTask: (taskId: string) => void;
   onOpenPath: (path: string) => void;
   onRevealPath: (path: string) => void;
+  onCopyLink: (url: string) => void;
   onReParseHistory: (url: string) => void;
   onDeleteHistory: (id: number, isParse: boolean, deleteFile?: boolean, row?: HistoryRow) => void;
   settings: AppSettings;
@@ -88,7 +101,7 @@ interface CaptureViewProps {
   onOpenTorrentFile: (path: string) => void;
   onImportTextFile: () => void;
   onDownloadVideo: (video: ParsedVideo, optionIndex: number) => Promise<void>;
-  onDownloadAllVideos: (pairs: Array<{ video: ParsedVideo; optionIndex: number }>) => Promise<void>;
+  selection: ResultSelection;
   onDownloadCover: (video: ParsedVideo) => void;
   onOpenClip: (video: ParsedVideo, optionIndex: number) => void;
   onOpenComments: (video: ParsedVideo) => void;
@@ -103,12 +116,7 @@ interface CaptureViewProps {
   onCheckCoreUpdate: () => void;
 }
 
-const PRESET_OPTIONS = [
-  { value: 'pick', zh: '手动挑选画质', en: 'Pick quality' },
-  { value: 'best', zh: '最高画质', en: 'Best quality' },
-  { value: '1080', zh: '优先 1080P', en: 'Prefer 1080p' },
-  { value: 'audio', zh: '仅提取音频', en: 'Audio only' },
-];
+const PRESET_OPTIONS = [...videoPresets, ...audioPresets];
 
 function platformDotColor(platform: string): string {
   const p = (platform || '').toLowerCase();
@@ -146,6 +154,7 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
   onSelectRecentTask,
   onOpenPath,
   onRevealPath,
+  onCopyLink,
   onReParseHistory,
   onDeleteHistory,
   settings,
@@ -158,7 +167,7 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
   onOpenTorrentFile,
   onImportTextFile,
   onDownloadVideo,
-  onDownloadAllVideos,
+  selection,
   onDownloadCover,
   onOpenClip,
   onOpenComments,
@@ -177,14 +186,19 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
   const lastAutoSubmitRef = useRef<{ text: string; ts: number }>({ text: '', ts: 0 });
   const [emptyHint, setEmptyHint] = useState('');
   const [homeTab, setHomeTab] = useState<'recent' | 'parses' | 'downloads'>('recent');
-  const [selectedOpts, setSelectedOpts] = useState<Record<string, number>>({});
   const [justAdded, setJustAdded] = useState<Record<string, boolean>>({});
   const [downloadingIds, setDownloadingIds] = useState<Record<string, boolean>>({});
-  const [batchDownloading, setBatchDownloading] = useState(false);
 
   const hasContent = videos.length > 0 || pending.length > 0 || errors.length > 0;
-  const detectedLinkCount = countTextLinks(input);
+  const linkPreview = classifyPreviewLinks(input);
+  const detectedLinkCount = linkPreview.total;
+  const directPreviewNames = linkPreview.directUrls.slice(0, 2).map(shortLinkName);
+  const directExtraCount = Math.max(0, linkPreview.directUrls.length - directPreviewNames.length);
+  const parsePreviewCount = linkPreview.parseUrls.length + linkPreview.shareUrls.length;
   const fmName = tFileManager(fileManagerName);
+  // Legacy 'pick' and 'best' both defaulted to the first format.
+  const preset = PRESET_OPTIONS.find(opt => opt.value === settings.preset) ?? PRESET_OPTIONS[0];
+  const PresetIcon = audioPresets.includes(preset) ? Headphones : Monitor;
 
   // Focus textarea on Cmd/Ctrl+L
   useEffect(() => {
@@ -210,22 +224,8 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
     onSubmit(overrideText);
   };
 
-  const pickDefaultOption = (video: ParsedVideo): number => {
-    if (selectedOpts[video.videoId] !== undefined) return selectedOpts[video.videoId];
-    if (!video.options.length) return 0;
-    if (settings.preset === 'audio') {
-      const idx = video.options.findIndex((o) => o.kind === 'audio');
-      return idx >= 0 ? idx : 0;
-    }
-    if (settings.preset === '1080') {
-      const idx = video.options.findIndex((o) => o.kind === 'video' && o.res <= 1080 && o.res >= 720);
-      return idx >= 0 ? idx : 0;
-    }
-    return 0;
-  };
-
   const handleDownloadClick = async (video: ParsedVideo) => {
-    const idx = pickDefaultOption(video);
+    const idx = selection.option(video);
     setDownloadingIds((m) => ({ ...m, [video.videoId]: true }));
     try {
       await onDownloadVideo(video, idx);
@@ -235,19 +235,6 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
       }, 1800);
     } finally {
       setDownloadingIds((m) => ({ ...m, [video.videoId]: false }));
-    }
-  };
-
-  const handleDownloadAll = async () => {
-    const pairs = videos
-      .filter((v) => v.options.length > 0)
-      .map((v) => ({ video: v, optionIndex: pickDefaultOption(v) }));
-    if (pairs.length === 0) return;
-    setBatchDownloading(true);
-    try {
-      await onDownloadAllVideos(pairs);
-    } finally {
-      setBatchDownloading(false);
     }
   };
 
@@ -398,7 +385,7 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                 </button>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="ml-auto flex items-center gap-2">
                 {detectedLinkCount >= 2 && (
                   <span
                     className="rounded-full px-2.5 py-0.5 text-[0.71875rem] font-medium tabular-nums"
@@ -417,6 +404,33 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {linkPreview.directUrls.length > 0 && (
+              <div
+                role="status"
+                aria-live="polite"
+                title={linkPreview.directUrls.join('\n')}
+                className="mt-2 flex items-center gap-2 rounded-xl px-3 py-1.5 text-[0.75rem]"
+                style={{
+                  background: 'var(--bg-subtle)',
+                  color: 'var(--text-secondary)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+              >
+                <Download aria-hidden="true" className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                <span className="min-w-0 flex-1 truncate">
+                  {parsePreviewCount > 0
+                    ? tr(
+                        `其中 ${linkPreview.directUrls.length} 条直链将直接加入下载队列（其余 ${parsePreviewCount} 条将先解析）：${directPreviewNames.join('、')}${directExtraCount > 0 ? ` 等 ${linkPreview.directUrls.length} 项` : ''}`,
+                        `${linkPreview.directUrls.length} direct link(s) will queue immediately (${parsePreviewCount} other will parse first): ${directPreviewNames.join(', ')}${directExtraCount > 0 ? ` (+${directExtraCount} more)` : ''}`,
+                      )
+                    : tr(
+                        `${linkPreview.directUrls.length} 条直链提交后将直接加入下载队列：${directPreviewNames.join('、')}${directExtraCount > 0 ? ` 等 ${linkPreview.directUrls.length} 项` : ''}`,
+                        `${linkPreview.directUrls.length} direct link(s) will queue immediately on submit: ${directPreviewNames.join(', ')}${directExtraCount > 0 ? ` (+${directExtraCount} more)` : ''}`,
+                      )}
+                </span>
+              </div>
+            )}
 
             {emptyHint && (
               <p
@@ -506,28 +520,26 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                 </button>
               )}
 
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-1 transition-colors hover:bg-[var(--bg-subtle)]">
-                <Monitor aria-hidden="true" className="h-[14px] w-[14px] shrink-0" />
+              <label
+                className="quality-preset"
+                title={tr('仅影响未手动选择的结果。优先不超过目标的画质。音轨不匹配时优先最佳原轨，没有独立音轨则使用首项。', 'Manual choices take priority. Prefers video up to the target. Falls back to the best source audio, then the first available format.')}
+              >
+                <PresetIcon aria-hidden="true" size={14} />
+                <span>{tr('默认格式', 'Default format')}</span>
+                <strong aria-hidden="true">{tr(preset.zh, preset.en)}</strong>
                 <select
-                  aria-label={tr('默认清晰度', 'Default quality')}
-                  value={settings.preset}
+                  aria-label={tr('默认下载格式', 'Default download format')}
+                  value={preset.value}
                   onChange={(e) => onUpdateSettings({ preset: e.target.value })}
-                  className="cursor-pointer bg-transparent pr-1 text-[0.75rem] font-medium outline-none"
-                  style={{ color: 'var(--text-secondary)' }}
                 >
-                  {PRESET_OPTIONS.map((opt) => (
-                    <option
-                      key={opt.value}
-                      value={opt.value}
-                      style={{
-                        background: 'var(--bg-surface-solid)',
-                        color: 'var(--text-primary)',
-                      }}
-                    >
-                      {tr(opt.zh, opt.en)}
-                    </option>
-                  ))}
+                  <optgroup label={tr('视频', 'Video')}>
+                    {videoPresets.map(opt => <option key={opt.value} value={opt.value}>{tr(opt.zh, opt.en)}</option>)}
+                  </optgroup>
+                  <optgroup label={tr('仅音频', 'Audio only')}>
+                    {audioPresets.map(opt => <option key={opt.value} value={opt.value}>{tr(opt.zh, opt.en)}</option>)}
+                  </optgroup>
                 </select>
+                <ChevronDown aria-hidden="true" size={13} />
               </label>
             </div>
           </div>
@@ -577,24 +589,11 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
             <section aria-label={tr('解析结果', 'Parsed results')} className="mt-7 space-y-2.5">
               {/* Batch Download Action Bar when 2+ parsed items are ready */}
               {videos.length >= 2 && (
-                <div className="flex items-center justify-between gap-2 px-1 pb-0.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-1 pb-0.5">
                   <span className="text-[0.8125rem] font-medium tabular-nums" style={{ color: 'var(--text-secondary)' }}>
                     {tr(`已解析 ${videos.length} 项内容`, `${videos.length} items parsed`)}
                   </span>
-                  <button
-                    type="button"
-                    disabled={batchDownloading}
-                    onClick={handleDownloadAll}
-                    className="inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-[0.78125rem] font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"
-                    style={{ background: 'var(--accent)', color: 'var(--on-accent)' }}
-                  >
-                    {batchDownloading ? (
-                      <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Download aria-hidden="true" className="h-3.5 w-3.5" />
-                    )}
-                    <span>{tr(`全部下载 (${videos.length})`, `Download All (${videos.length})`)}</span>
-                  </button>
+                  <ResultActions selection={selection} />
                 </div>
               )}
 
@@ -724,7 +723,7 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
               {/* Parsed Media Cards — 3-row spacious layout with full unobstructed title */}
               <AnimatePresence mode="popLayout">
                 {videos.map((video, idx) => {
-                  const chosen = pickDefaultOption(video);
+                  const chosen = selection.option(video);
                   const added = justAdded[video.videoId];
                   const busy = downloadingIds[video.videoId];
                   const alreadyExists = video.downloaded.some((d) => d.exists);
@@ -759,9 +758,10 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                       initial="hidden"
                       animate="visible"
                       exit="exit"
-                      className="sift-glass group relative flex flex-col gap-3 rounded-2xl p-3.5 transition-colors hover:border-[var(--border-strong)]"
+                      className="sift-glass group relative flex flex-col gap-3 rounded-2xl p-3.5"
                     >
                       <div className="flex flex-col gap-3.5 sm:flex-row sm:items-stretch">
+                        {videos.length >= 2 && <ResultCheckbox selection={selection} video={video} />}
                         <MediaThumb
                           contentType={video.isGallery ? 'gallery' : 'video'}
                           platform={video.platform}
@@ -857,12 +857,24 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                               </button>
                             )}
 
-                            {alreadyExists && (
+                            {(taskDone || alreadyExists) && (
                               <span
-                                className="shrink-0 rounded-md px-2 py-0.5 text-[0.71875rem] font-medium"
+                                className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[0.71875rem] font-medium"
                                 style={{ background: 'var(--success-soft)', color: 'var(--success)' }}
+                                title={
+                                  taskDone && linkedTask?.quality
+                                    ? tr(`已下载：${linkedTask.quality}（可继续切换画质再次下载）`, `Downloaded: ${linkedTask.quality} (you can still download another format)`)
+                                    : tr('本地已下载过该视频，仍可切换画质再次下载', 'Already saved locally; you can still download another format')
+                                }
                               >
-                                {tr('本地已存在', 'Already saved')}
+                                <Check aria-hidden="true" className="h-3 w-3" />
+                                <span>
+                                  {taskDone
+                                    ? linkedTask?.quality && linkedTask.quality.length <= 18
+                                      ? tr(`已下载 · ${linkedTask.quality}`, `Saved · ${linkedTask.quality}`)
+                                      : tr('已下载', 'Downloaded')
+                                    : tr('本地已存在', 'Already saved')}
+                                </span>
                               </span>
                             )}
 
@@ -892,18 +904,8 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                               <select
                                 aria-label={tr('选择清晰度', 'Select quality')}
                                 value={chosen}
-                                onChange={(e) =>
-                                  setSelectedOpts((m) => ({
-                                    ...m,
-                                    [video.videoId]: Number(e.target.value),
-                                  }))
-                                }
-                                className="h-9 min-w-[200px] max-w-[420px] flex-1 cursor-pointer truncate rounded-xl px-3 text-[0.8125rem] outline-none transition-colors"
-                                style={{
-                                  background: 'var(--bg-subtle)',
-                                  color: 'var(--text-primary)',
-                                  border: '1px solid var(--border-subtle)',
-                                }}
+                                onChange={(e) => selection.choose(video.videoId, Number(e.target.value))}
+                                className="result-format h-9 min-w-0 max-w-[420px] flex-1 cursor-pointer truncate rounded-xl px-3 text-[0.8125rem] transition-colors"
                               >
                                 {video.options.map((opt) => (
                                   <option
@@ -914,7 +916,7 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                                       color: 'var(--text-primary)',
                                     }}
                                   >
-                                    {opt.label}
+                                    {formatLabel(opt, lang)}
                                   </option>
                                 ))}
                               </select>
@@ -922,7 +924,7 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                               <div className="flex-1" />
                             )}
 
-                            <div className="flex shrink-0 items-center gap-1">
+                            <div className="result-tools flex shrink-0 items-center gap-1">
                               {!video.isGallery && video.duration > 0 && (
                                 <button
                                   type="button"
@@ -972,17 +974,17 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
 
                               <button
                                 type="button"
-                                disabled={busy || video.options.length === 0}
+                                disabled={busy || selection.busy || video.options.length === 0}
                                 onClick={() => handleDownloadClick(video)}
                                 className="ml-1 inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-4 text-[0.8125rem] font-semibold tabular-nums transition-colors disabled:opacity-50"
                                 style={{
-                                  background: taskDone || added ? 'var(--success)' : 'var(--accent)',
+                                  background: added ? 'var(--success)' : 'var(--accent)',
                                   color: 'var(--on-accent)',
                                 }}
                               >
                                 {busy || taskActive ? (
                                   <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin" />
-                                ) : taskDone || added ? (
+                                ) : added ? (
                                   <Check aria-hidden="true" className="h-3.5 w-3.5" />
                                 ) : (
                                   <Download aria-hidden="true" className="h-3.5 w-3.5" />
@@ -994,11 +996,9 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                                       : taskPct > 0
                                         ? `${taskPct}%`
                                         : tr('下载中', 'Saving')
-                                    : taskDone
-                                      ? tr('已下载', 'Done')
-                                      : added
-                                        ? tr('已加入', 'Queued')
-                                        : tr('下载', 'Download')}
+                                    : added
+                                      ? tr('已加入', 'Queued')
+                                      : tr('下载', 'Download')}
                                 </span>
                               </button>
                             </div>
@@ -1103,7 +1103,7 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                             aria-valuenow={taskIndeterminate ? undefined : taskDone ? 100 : taskPct}
                             aria-valuemin={0}
                             aria-valuemax={100}
-                            className="h-[5px] w-full overflow-hidden rounded-full"
+                            className="h-[4px] w-full overflow-hidden rounded-full"
                             style={{ background: 'var(--border-subtle)' }}
                           >
                             {taskIndeterminate ? (
@@ -1476,6 +1476,7 @@ export const CaptureView: React.FC<CaptureViewProps> = ({
                             </button>
 
                             <div className="flex shrink-0 items-center gap-1.5">
+                              <CopyLinkButton url={row.url} onCopyLink={onCopyLink} compact />
                               {row.url && (
                                 <button
                                   type="button"

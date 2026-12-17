@@ -152,7 +152,7 @@ export const CollectionModal: React.FC<CollectionModalProps> = ({
           {/* Filter & Select All */}
           <div className="flex items-center justify-between gap-2">
             <div
-              className="flex h-8 flex-1 items-center gap-2 rounded-xl px-2.5"
+              className="sift-search-pill flex h-8 flex-1 items-center gap-2 rounded-xl px-2.5"
               style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)' }}
             >
               <Search className="h-3.5 w-3.5" style={{ color: 'var(--text-muted)' }} />

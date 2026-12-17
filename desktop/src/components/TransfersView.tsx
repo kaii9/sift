@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   ArrowDownToLine,
@@ -24,6 +24,20 @@ import { TitleTooltip } from './TitleTooltip';
 
 export type TransferQueueTab = 'incomplete' | 'completed';
 
+export interface TransferBatchSelection {
+  mediaIds: string[];
+  panIds: string[];
+  gdriveIds: number[];
+  historyRows: HistoryRow[];
+}
+
+export type TransferBatchSelectionAction =
+  | 'pause'
+  | 'resume'
+  | 'cancelOrRemove'
+  | 'deleteRecords'
+  | 'deleteFiles';
+
 interface TransfersViewProps {
   mediaTasks: MediaTask[];
   panTasks: PanTask[];
@@ -38,6 +52,7 @@ interface TransfersViewProps {
   onHistoryDelete: (row: HistoryRow, deleteFile: boolean) => void;
   onReParse: (url: string) => void;
   onBatchAction: (action: 'pauseAll' | 'resumeAll' | 'retryFailed' | 'clearDone') => void;
+  onBatchSelected: (action: TransferBatchSelectionAction, selection: TransferBatchSelection) => void;
   onOpenPath: (path: string) => void;
   onRevealPath: (path: string) => void;
   onOpenUrl: (url: string) => void;
@@ -79,6 +94,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   onHistoryDelete,
   onReParse,
   onBatchAction,
+  onBatchSelected,
   onOpenPath,
   onRevealPath,
   onOpenUrl,
@@ -160,6 +176,143 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
     }
   }, [queueTab, onRefreshExists]);
 
+  // Multi-select state per active queue tab
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  const lastClickedIdxRef = useRef<number | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+
+  const selectableIds = useMemo(() => {
+    if (queueTab === 'incomplete') {
+      return incompleteItems.map((i) => i.id);
+    }
+    return completedItems.filter((i) => i.kind !== 'gdrive').map((i) => i.id);
+  }, [queueTab, incompleteItems, completedItems]);
+
+  // Clear selection when switching queue tabs
+  useEffect(() => {
+    setSelectedIds(new Set());
+    lastClickedIdxRef.current = null;
+  }, [queueTab]);
+
+  // Prune any selected IDs that left the current queue
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const present = new Set(selectableIds);
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (present.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [selectableIds]);
+
+  const selectedCount = selectedIds.size;
+  const allSelected = selectableIds.length > 0 && selectedCount === selectableIds.length;
+  const someSelected = selectedCount > 0 && !allSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someSelected;
+    }
+  }, [someSelected]);
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(selectableIds));
+    }
+    lastClickedIdxRef.current = null;
+  };
+
+  const toggleItemSelect = (id: string, shiftKey: boolean) => {
+    const idx = selectableIds.indexOf(id);
+    if (idx === -1) return;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastClickedIdxRef.current !== null && lastClickedIdxRef.current !== idx) {
+        const start = Math.min(lastClickedIdxRef.current, idx);
+        const end = Math.max(lastClickedIdxRef.current, idx);
+        const shouldSelect = !prev.has(id);
+        for (let i = start; i <= end; i++) {
+          const itemId = selectableIds[i];
+          if (!itemId) continue;
+          if (shouldSelect) next.add(itemId);
+          else next.delete(itemId);
+        }
+      } else if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+    lastClickedIdxRef.current = idx;
+  };
+
+  const selectionSummary = useMemo(() => {
+    const mediaIds: string[] = [];
+    const panIds: string[] = [];
+    const gdriveIds: number[] = [];
+    const historyRows: HistoryRow[] = [];
+    let pauseableCount = 0;
+    let resumableCount = 0;
+    let hasDeletableFile = false;
+
+    if (queueTab === 'incomplete') {
+      for (const item of incompleteItems) {
+        if (!selectedIds.has(item.id)) continue;
+        if (item.kind === 'media') {
+          mediaIds.push(item.task.id);
+          if (item.task.status === 'running' || item.task.status === 'merging' || item.task.status === 'queued') {
+            pauseableCount++;
+          }
+          if (item.task.status === 'paused' || item.task.status === 'failed' || item.task.status === 'canceled') {
+            resumableCount++;
+          }
+        } else if (item.kind === 'pan') {
+          panIds.push(item.task.id);
+          if (item.task.status === 'running' || item.task.status === 'queued') pauseableCount++;
+          if (item.task.status === 'paused' || item.task.status === 'failed') resumableCount++;
+        } else if (item.kind === 'gdrive') {
+          gdriveIds.push(item.job.id);
+          if (item.job.status === 'failed') resumableCount++;
+        }
+      }
+    } else {
+      for (const item of completedItems) {
+        if (!selectedIds.has(item.id) || item.kind === 'gdrive') continue;
+        if (item.kind === 'media') {
+          mediaIds.push(item.task.id);
+          if (item.task.filepath && item.task.fileExists !== false) hasDeletableFile = true;
+        } else if (item.kind === 'pan') {
+          panIds.push(item.task.id);
+          if ((item.task.filePath || item.task.saveDir) && item.task.fileExists !== false) hasDeletableFile = true;
+        } else if (item.kind === 'history') {
+          historyRows.push(item.row);
+          if (item.row.filepath && item.row.exists !== false) hasDeletableFile = true;
+        }
+      }
+    }
+
+    return {
+      payload: { mediaIds, panIds, gdriveIds, historyRows } as TransferBatchSelection,
+      pauseableCount,
+      resumableCount,
+      hasDeletableFile,
+    };
+  }, [queueTab, incompleteItems, completedItems, selectedIds]);
+
+  const runSelectedAction = (action: TransferBatchSelectionAction) => {
+    onBatchSelected(action, selectionSummary.payload);
+    if (action !== 'deleteFiles') {
+      setSelectedIds(new Set());
+    }
+  };
+
   const activeCount = incompleteItems.filter((i) => i.sortRank <= 1).length;
   const pausedCount = incompleteItems.filter((i) => i.sortRank === 2).length;
   const failedCount = incompleteItems.filter((i) => i.sortRank === 3).length;
@@ -170,7 +323,8 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   return (
     <div className="flex h-full flex-col">
       {/* Queue Switcher + Aggregate Controls */}
-      <div className="mx-auto flex w-full max-w-[1020px] flex-wrap items-center justify-between gap-3 px-6 pt-3 pb-2.5">
+      <div className="mx-auto w-full max-w-[1020px] space-y-2 px-6 pt-3 pb-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           {/* Two-queue segmented switcher: 未完成 / 已下载 */}
           <div
@@ -293,6 +447,107 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
             </>
           )}
         </div>
+        </div>
+
+        {/* Multi-Select & Batch Action Bar */}
+        {selectableIds.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <label
+              className="inline-flex cursor-pointer select-none items-center gap-2 rounded-lg px-2 py-1 text-[0.75rem] font-medium transition-colors hover:bg-[var(--bg-subtle-hover)]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <input
+                ref={selectAllRef}
+                type="checkbox"
+                checked={allSelected}
+                onChange={toggleSelectAll}
+                aria-label={allSelected ? tr('取消全选当前队列', 'Deselect all items in queue') : tr('全选当前队列', 'Select all items in queue')}
+                className="h-3.5 w-3.5 cursor-pointer rounded accent-[var(--accent)]"
+              />
+              <span>{allSelected ? tr('取消全选', 'Deselect All') : tr('全选', 'Select All')}</span>
+              <span
+                className="text-[0.6875rem] tabular-nums"
+                style={{ color: selectedCount > 0 ? 'var(--accent)' : 'var(--text-muted)' }}
+              >
+                {selectedCount > 0
+                  ? tr(`已选 ${selectedCount} / ${selectableIds.length}`, `${selectedCount} / ${selectableIds.length} selected`)
+                  : tr(`共 ${selectableIds.length} 项`, `${selectableIds.length} items`)}
+              </span>
+            </label>
+
+            {selectedCount > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="rounded-lg px-2 py-1 text-[0.75rem] transition-colors hover:bg-[var(--bg-subtle-hover)]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {tr('取消选择', 'Clear')}
+                </button>
+
+                {queueTab === 'incomplete' ? (
+                  <>
+                    {selectionSummary.pauseableCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => runSelectedAction('pause')}
+                        className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[0.75rem] font-medium transition-colors hover:bg-[var(--bg-subtle-hover)]"
+                        style={{ color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)', background: 'var(--bg-surface)' }}
+                      >
+                        <Pause aria-hidden="true" className="h-3.5 w-3.5" />
+                        <span>{tr(`暂停 (${selectionSummary.pauseableCount})`, `Pause (${selectionSummary.pauseableCount})`)}</span>
+                      </button>
+                    )}
+                    {selectionSummary.resumableCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => runSelectedAction('resume')}
+                        className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[0.75rem] font-medium transition-colors hover:opacity-90"
+                        style={{ color: 'var(--accent)', background: 'var(--accent-soft)' }}
+                      >
+                        <Play aria-hidden="true" className="h-3.5 w-3.5" />
+                        <span>{tr(`继续 / 重试 (${selectionSummary.resumableCount})`, `Resume (${selectionSummary.resumableCount})`)}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => runSelectedAction('cancelOrRemove')}
+                      className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[0.75rem] font-medium transition-opacity hover:opacity-90"
+                      style={{ color: 'var(--danger)', background: 'var(--danger-soft)' }}
+                    >
+                      <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+                      <span>{tr(`取消 / 移除 (${selectedCount})`, `Remove (${selectedCount})`)}</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => runSelectedAction('deleteRecords')}
+                      className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[0.75rem] font-medium transition-colors hover:bg-[var(--bg-subtle-hover)]"
+                      style={{ color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)', background: 'var(--bg-surface)' }}
+                    >
+                      <FileX2 aria-hidden="true" className="h-3.5 w-3.5" />
+                      <span>{tr(`删除记录 (${selectedCount})`, `Remove (${selectedCount})`)}</span>
+                    </button>
+                    {selectionSummary.hasDeletableFile && (
+                      <button
+                        type="button"
+                        onClick={() => runSelectedAction('deleteFiles')}
+                        className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[0.75rem] font-medium transition-opacity hover:opacity-90"
+                        style={{ color: 'var(--danger)', background: 'var(--danger-soft)' }}
+                      >
+                        <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+                        <span>{tr(`删除文件 (${selectedCount})`, `Delete Files (${selectedCount})`)}</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Transfer List Body */}
@@ -319,6 +574,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                 {incompleteItems.map((item, idx) => {
                   if (item.kind === 'media') {
                     const t = item.task;
+                    const isSelected = selectedIds.has(item.id);
                     const pct = Math.min(100, Math.max(0, Math.round(t.progress * 100)));
                     const active = t.status === 'running' || t.status === 'merging';
                     const indeterminate = (t.status === 'running' && pct === 0 && t.downloaded === 0) || t.status === 'merging';
@@ -344,8 +600,21 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                         className={`sift-glass group relative overflow-hidden rounded-2xl px-4 py-3 ${
                           highlightTaskId === item.id ? 'sift-highlight-ring' : ''
                         }`}
+                        style={
+                          isSelected
+                            ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent-soft)' }
+                            : undefined
+                        }
                       >
-                        <div className="flex items-center justify-between gap-3.5">
+                        <div className="flex items-center justify-between gap-3">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => toggleItemSelect(item.id, Boolean((e.nativeEvent as MouseEvent).shiftKey))}
+                            aria-label={tr(`选择 ${t.title}`, `Select ${t.title}`)}
+                            className="h-4 w-4 shrink-0 cursor-pointer rounded accent-[var(--accent)]"
+                          />
                           <MediaThumb
                             contentType={mediaType}
                             platform={t.platform}
@@ -411,7 +680,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                                 aria-valuenow={indeterminate ? undefined : pct}
                                 aria-valuemin={0}
                                 aria-valuemax={100}
-                                className="h-[6px] flex-1 overflow-hidden rounded-full"
+                                className="h-[4px] flex-1 overflow-hidden rounded-full"
                                 style={{ background: 'var(--border-subtle)' }}
                               >
                                 {indeterminate ? (
@@ -489,6 +758,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
 
                   if (item.kind === 'pan') {
                     const t = item.task;
+                    const isSelected = selectedIds.has(item.id);
                     const pct = t.size > 0 ? Math.min(100, Math.round((t.downloaded / t.size) * 100)) : 0;
                     const active = t.status === 'running';
                     const indeterminate = active && t.size === 0 && t.downloaded === 0;
@@ -511,8 +781,21 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                         className={`sift-glass group relative overflow-hidden rounded-2xl px-4 py-3 ${
                           highlightTaskId === item.id ? 'sift-highlight-ring' : ''
                         }`}
+                        style={
+                          isSelected
+                            ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent-soft)' }
+                            : undefined
+                        }
                       >
-                        <div className="flex items-center justify-between gap-3.5">
+                        <div className="flex items-center justify-between gap-3">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onClick={(e) => e.stopPropagation()}
+                            onChange={(e) => toggleItemSelect(item.id, Boolean((e.nativeEvent as MouseEvent).shiftKey))}
+                            aria-label={tr(`选择 ${t.name}`, `Select ${t.name}`)}
+                            className="h-4 w-4 shrink-0 cursor-pointer rounded accent-[var(--accent)]"
+                          />
                           <MediaThumb contentType={panType} platform={platLabel} sizeClass="h-[54px] w-[92px]" />
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-1.5">
@@ -561,7 +844,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                                 aria-valuenow={indeterminate ? undefined : pct}
                                 aria-valuemin={0}
                                 aria-valuemax={100}
-                                className="h-[6px] flex-1 overflow-hidden rounded-full"
+                                className="h-[4px] flex-1 overflow-hidden rounded-full"
                                 style={{ background: 'var(--border-subtle)' }}
                               >
                                 {indeterminate ? (
@@ -639,6 +922,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
 
                   // Incomplete GDrive upload job
                   const j = item.job;
+                  const isSelected = selectedIds.has(item.id);
                   const pct = Math.min(100, Math.round(j.progress * 100));
                   const active = j.status === 'running';
                   const failed = j.status === 'failed';
@@ -653,8 +937,21 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                       animate="visible"
                       exit="exit"
                       className="sift-glass relative overflow-hidden rounded-2xl px-4 py-3"
+                      style={
+                        isSelected
+                          ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent-soft)' }
+                          : undefined
+                      }
                     >
                       <div className="flex items-center justify-between gap-3">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => toggleItemSelect(item.id, Boolean((e.nativeEvent as MouseEvent).shiftKey))}
+                          aria-label={tr(`选择 ${j.title}`, `Select ${j.title}`)}
+                          className="h-4 w-4 shrink-0 cursor-pointer rounded accent-[var(--accent)]"
+                        />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-2">
                             <span
@@ -679,7 +976,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                           </div>
                           <div className="mt-2 flex items-center gap-2.5">
                             <div
-                              className="h-[6px] flex-1 overflow-hidden rounded-full"
+                              className="h-[4px] flex-1 overflow-hidden rounded-full"
                               style={{ background: 'var(--border-subtle)' }}
                             >
                               <motion.div
@@ -745,6 +1042,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
               {completedItems.map((item, idx) => {
                 if (item.kind === 'media') {
                   const t = item.task;
+                  const isSelected = selectedIds.has(item.id);
                   const mediaType: ContentType =
                     t.kind === 'gallery' ? 'gallery' : t.kind === 'audio' ? 'audio' : 'video';
                   const exists = t.fileExists !== false;
@@ -763,8 +1061,21 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                       className={`sift-glass group relative overflow-hidden rounded-2xl px-4 py-3 ${
                         highlightTaskId === item.id ? 'sift-highlight-ring' : ''
                       }`}
+                      style={
+                        isSelected
+                          ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent-soft)' }
+                          : undefined
+                      }
                     >
                       <div className="flex flex-wrap items-center justify-between gap-3 sm:flex-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => toggleItemSelect(item.id, Boolean((e.nativeEvent as MouseEvent).shiftKey))}
+                          aria-label={tr(`选择 ${t.title}`, `Select ${t.title}`)}
+                          className="h-4 w-4 shrink-0 cursor-pointer rounded accent-[var(--accent)]"
+                        />
                         <MediaThumb
                           contentType={mediaType}
                           platform={t.platform}
@@ -901,6 +1212,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
 
                 if (item.kind === 'pan') {
                   const t = item.task;
+                  const isSelected = selectedIds.has(item.id);
                   const targetPath = t.filePath || t.saveDir || '';
                   const exists = t.fileExists !== false;
                   const canOpen = Boolean(targetPath && exists);
@@ -921,8 +1233,21 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                       className={`sift-glass group relative overflow-hidden rounded-2xl px-4 py-3 ${
                         highlightTaskId === item.id ? 'sift-highlight-ring' : ''
                       }`}
+                      style={
+                        isSelected
+                          ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent-soft)' }
+                          : undefined
+                      }
                     >
                       <div className="flex flex-wrap items-center justify-between gap-3 sm:flex-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => toggleItemSelect(item.id, Boolean((e.nativeEvent as MouseEvent).shiftKey))}
+                          aria-label={tr(`选择 ${t.name}`, `Select ${t.name}`)}
+                          className="h-4 w-4 shrink-0 cursor-pointer rounded accent-[var(--accent)]"
+                        />
                         <MediaThumb contentType={panType} platform={platLabel} sizeClass="h-[50px] w-[86px]" />
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
@@ -1018,6 +1343,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
 
                 if (item.kind === 'history') {
                   const row = item.row;
+                  const isSelected = selectedIds.has(item.id);
                   const ctype: ContentType = (row.contentType ||
                     row.content_type ||
                     (row.kind === 'pan' ? 'pan' : 'video')) as ContentType;
@@ -1035,8 +1361,21 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                       animate="visible"
                       exit="exit"
                       className="sift-glass group relative overflow-hidden rounded-2xl px-4 py-3"
+                      style={
+                        isSelected
+                          ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent-soft)' }
+                          : undefined
+                      }
                     >
                       <div className="flex flex-wrap items-center justify-between gap-3 sm:flex-nowrap">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={(e) => toggleItemSelect(item.id, Boolean((e.nativeEvent as MouseEvent).shiftKey))}
+                          aria-label={tr(`选择 ${row.title}`, `Select ${row.title}`)}
+                          className="h-4 w-4 shrink-0 cursor-pointer rounded accent-[var(--accent)]"
+                        />
                         <MediaThumb
                           contentType={ctype}
                           platform={row.platform}

@@ -18,10 +18,12 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"pandl/internal/config"
@@ -38,14 +40,23 @@ const engineVersion = "2.7.0"
 func main() {
 	dataDirFlag := flag.String("data", "", "用户数据目录（留空使用系统默认）")
 	appVerFlag := flag.String("app-version", sift.AppVersion, "软件版本号")
+	httpAddrFlag := flag.String("http", "", "独立启用远程网页访问监听地址（如 100.x.y.z:8787 或 :8787）")
+	webDirFlag := flag.String("web-dir", "", "前端静态文件目录（留空自动探测 web/ 或 desktop/dist）")
+	tokenFlag := flag.String("token", "", "固定远程访问令牌（留空则使用环境变量 SIFT_WEB_TOKEN 或自动生成加密持久化令牌）")
+	headlessFlag := flag.Bool("headless", false, "无桌面宿主模式：仅运行后台与 HTTP 服务，按 Ctrl+C / SIGTERM 退出")
 	flag.Parse()
 
 	log.SetOutput(os.Stderr)
 	log.SetFlags(log.Ltime)
 
 	out := &writer{w: bufio.NewWriter(os.Stdout)}
+	hub := newEventHub(out, *headlessFlag)
 	fatal := func(msg string) {
-		out.send(event{Event: "fatal", Data: msg})
+		if *headlessFlag {
+			log.Printf("致命错误：%s", msg)
+		} else {
+			out.send(event{Event: "fatal", Data: msg})
+		}
 		os.Exit(2)
 	}
 
@@ -82,7 +93,7 @@ func main() {
 	}
 
 	emitFn := func(ev string, data any) {
-		out.send(event{Event: ev, Data: data})
+		hub.emit(event{Event: ev, Data: data})
 	}
 
 	biliSvc := sift.NewBilibiliService(dataDir, secrets, settingsStore)
@@ -94,7 +105,7 @@ func main() {
 		fatal("读取媒体下载队列失败：" + err.Error())
 	}
 
-	bridge := newBridge(out)
+	bridge := newBridge(hub)
 	panCore, err := core.New(core.Options{
 		Interactive: true,
 		DataDir:     panDataDir,
@@ -152,22 +163,60 @@ func main() {
 		media:      mediaEng,
 		pan:        panCore,
 		out:        out,
+		hub:        hub,
 		inflight:   map[int64]context.CancelFunc{},
 	}
 	srv.base, srv.stop = context.WithCancel(context.Background())
 
-	out.send(event{Event: "ready", Data: map[string]any{
-		"appName":     sift.AppName,
-		"appCnName":   sift.AppCnName,
-		"version":     engineVersion,
-		"platform":    sift.PlatformTag(),
-		"dataDir":     dataDir,
-		"panDataDir":  panDataDir,
-		"downloadDir": curSettings.DownloadDir,
-		"settings":    panCore.Queue.Settings(),
-	}})
+	readyPayload := func() map[string]any {
+		return map[string]any{
+			"appName":     sift.AppName,
+			"appCnName":   sift.AppCnName,
+			"version":     engineVersion,
+			"platform":    sift.PlatformTag(),
+			"dataDir":     dataDir,
+			"panDataDir":  panDataDir,
+			"downloadDir": settingsStore.Get().DownloadDir,
+			"settings":    panCore.Queue.Settings(),
+		}
+	}
+
+	cliToken := strings.TrimSpace(*tokenFlag)
+	if cliToken == "" {
+		cliToken = strings.TrimSpace(os.Getenv("SIFT_WEB_TOKEN"))
+	}
+	httpAddr := strings.TrimSpace(*httpAddrFlag)
+	if httpAddr == "" && *headlessFlag {
+		httpAddr = fmt.Sprintf("127.0.0.1:%d", curSettings.RemotePort)
+	}
+	srv.remote = newRemoteServer(srv, hub, httpAddr, *webDirFlag, cliToken, readyPayload)
+	if httpAddr != "" {
+		if err := srv.remote.StartFromCLI(); err != nil {
+			fatal("启动远程 HTTP 服务失败：" + err.Error())
+		}
+		st := srv.remote.Status()
+		log.Printf("[remote] Sift Web 服务已启动：%s（可访问地址：%v）", st.ListenAddr, st.URLs)
+	} else if curSettings.RemoteEnabled {
+		st := srv.remote.ApplySettings(curSettings)
+		if st.Error != "" {
+			log.Printf("[remote] 自动启动远程访问失败：%s", st.Error)
+		}
+	}
+
+	srv.bots = newBotManager(srv, hub)
+	srv.bots.StartSaved()
+
+	hub.emit(event{Event: "ready", Data: readyPayload()})
 
 	mediaEng.StartSavedTasks()
+
+	if *headlessFlag {
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		<-sigCh
+		srv.shutdown(bridge)
+		return
+	}
 
 	in := bufio.NewReaderSize(os.Stdin, 2<<20)
 	for {
@@ -250,6 +299,9 @@ type server struct {
 	media      *sift.MediaEngine
 	pan        *core.Core
 	out        *writer
+	hub        *eventHub
+	remote     *remoteServer
+	bots       *botManager
 
 	base     context.Context
 	stop     context.CancelFunc
@@ -261,13 +313,14 @@ type server struct {
 }
 
 var inlineMethods = map[string]bool{
-	"ping": true, "cancel": true, "detect": true, "detectLinks": true,
+	"ping": true, "capabilities": true, "cancel": true, "detect": true, "detectLinks": true,
 	"settingsGet": true, "settingsSave": true, "openPath": true, "revealPath": true, "openUrl": true,
 	"taskList": true, "taskPause": true, "taskCancel": true,
 	"taskClearDone": true, "taskRetryFailed": true,
 	"historyList": true, "historyParses": true, "historyFacets": true, "historySections": true,
 	"historyRename": true, "historyCreateSection": true, "historyDeleteSection": true,
-	"historyMove": true, "recordPanParse": true, "checkPaths": true,
+	"historyMove": true, "recordPanParse": true, "checkPaths": true, "resolveFileId": true,
+	"remoteStatus": true, "remoteConfigure": true, "remoteRotateToken": true, "botStatus": true,
 	"commentCancel": true, "sniffStop": true, "closeShare": true, "accounts": true, "logout": true,
 	"listTasks": true, "pause": true, "resume": true, "pauseMany": true, "resumeMany": true,
 	"pauseAll": true, "resumeAll": true, "clearCompleted": true, "retryFailed": true,
@@ -322,6 +375,15 @@ func (s *server) sendReply(id int64, res any, err error) {
 func (s *server) shutdown(b *bridge) {
 	s.once.Do(func() {
 		s.stop()
+		if s.bots != nil {
+			s.bots.Stop()
+		}
+		if s.remote != nil {
+			s.remote.Stop()
+		}
+		if s.hub != nil {
+			s.hub.closeAll()
+		}
 		s.media.Shutdown()
 		s.browser.Shutdown()
 		s.pan.Close()
@@ -366,6 +428,21 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 	switch method {
 	case "ping":
 		return engineVersion, nil
+
+	case "capabilities":
+		return map[string]any{
+			"engineVersion":        engineVersion,
+			"appVersion":           s.appVersion,
+			"httpRpc":              true,
+			"sse":                  true,
+			"subtitleSearch":       true,
+			"sectionSubtitleAlign": true,
+			"nativeSectionClip":    true,
+			"clientRequestId":      true,
+			"readOnlyParse":        true,
+			"isolateParseEvents":   true,
+			"subtitleStatus":       true,
+		}, nil
 
 	case "bootstrap":
 		return s.rpcBootstrap(), nil
@@ -455,6 +532,83 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		}
 		return res, nil
 
+	case "resolveFileId":
+		m := decodeMap(raw)
+		if id := int64Field(m, "historyId"); id > 0 {
+			if _, _, ok := s.hist.DownloadRecordForServing(id); ok {
+				return map[string]any{"id": id}, nil
+			}
+		}
+		id := s.hist.FindDownloadID(strField(m, "vkey"), strField(m, "filepath"))
+		return map[string]any{"id": id}, nil
+
+	case "remoteStatus":
+		if s.remote == nil {
+			return RemoteStatus{}, nil
+		}
+		return s.remote.Status(), nil
+
+	case "remoteConfigure":
+		m := decodeMap(raw)
+		patch := map[string]any{}
+		if v, ok := m["enabled"].(bool); ok {
+			patch["remote_enabled"] = v
+		}
+		if v := strings.TrimSpace(strField(m, "bind")); v != "" {
+			patch["remote_bind"] = v
+		}
+		if v := int(int64Field(m, "port")); v > 0 {
+			patch["remote_port"] = v
+		}
+		if v, ok := m["trustTailscale"].(bool); ok {
+			patch["remote_trust_tailscale"] = v
+		}
+		updated, err := s.settings.Update(patch)
+		if err != nil {
+			return nil, err
+		}
+		if s.remote == nil {
+			return RemoteStatus{}, nil
+		}
+		return s.remote.ApplySettings(updated), nil
+
+	case "remoteRotateToken":
+		if s.remote == nil {
+			return RemoteStatus{}, errors.New("远程服务未初始化")
+		}
+		return s.remote.RotateToken()
+
+	case "remoteRestartTunnel":
+		if s.remote == nil {
+			return RemoteStatus{}, errors.New("远程服务未初始化")
+		}
+		return s.remote.RestartTunnel(), nil
+
+	case "remoteInstallCloudflared":
+		if s.remote == nil {
+			return RemoteStatus{}, errors.New("远程服务未初始化")
+		}
+		return s.remote.InstallCloudflared(ctx)
+
+	case "botStatus":
+		if s.bots == nil {
+			return BotStatus{}, nil
+		}
+		return s.bots.Status(), nil
+
+	case "botConfigure":
+		if s.bots == nil {
+			return BotStatus{}, errors.New("机器人服务未初始化")
+		}
+		return s.bots.Configure(decodeMap(raw))
+
+	case "botTest":
+		if s.bots == nil {
+			return nil, errors.New("机器人服务未初始化")
+		}
+		m := decodeMap(raw)
+		return s.bots.TestConnection(ctx, strField(m, "platform"), m)
+
 	case "openUrl":
 		_ = sift.OpenURL(strField(decodeMap(raw), "url"))
 		return true, nil
@@ -476,9 +630,11 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 	// ---- Parsing & Collections
 	case "parse":
 		var p struct {
-			URLs  any              `json:"urls"`
-			Probe *bool            `json:"probe"`
-			Extra *sift.ParseExtra `json:"extra"`
+			URLs          any              `json:"urls"`
+			Probe         *bool            `json:"probe"`
+			Extra         *sift.ParseExtra `json:"extra"`
+			ReadOnly      bool             `json:"readOnly"`
+			IsolateEvents bool             `json:"isolateEvents"`
 		}
 		_ = json.Unmarshal(raw, &p)
 		var urls []string
@@ -502,7 +658,12 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		if p.Probe != nil {
 			probe = *p.Probe
 		}
-		jobID, list := s.media.SubmitParse(urls, probe, p.Extra)
+		jobID, list := s.media.SubmitParseWithOptions(urls, sift.ParseOptions{
+			Probe:         probe,
+			Extra:         p.Extra,
+			ReadOnly:      p.ReadOnly,
+			IsolateEvents: p.IsolateEvents,
+		})
 		return map[string]any{"jobId": jobID, "urls": list}, nil
 
 	case "biliMyFavorites":
@@ -684,12 +845,13 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 			v := int64Field(m, "section")
 			sec = &v
 		}
-		return s.hist.RecentFiltered(
+		return s.hist.RecentFilteredWithContentType(
 			strField(m, "search"),
 			int(int64Field(m, "limit")),
 			sec,
 			strField(m, "kind"),
 			strField(m, "source"),
+			strField(m, "contentType"),
 		), nil
 
 	case "historyParses":
@@ -1128,7 +1290,7 @@ type tasksChanged struct {
 }
 
 type bridge struct {
-	out            *writer
+	hub            *eventHub
 	mu             sync.Mutex
 	index          map[string]int
 	updated        []queue.TaskView
@@ -1145,9 +1307,9 @@ type bridge struct {
 	done           chan struct{}
 }
 
-func newBridge(out *writer) *bridge {
+func newBridge(hub *eventHub) *bridge {
 	b := &bridge{
-		out: out, index: map[string]int{}, gone: map[string]bool{},
+		hub: hub, index: map[string]int{}, gone: map[string]bool{},
 		wake: make(chan struct{}, 1), quit: make(chan struct{}), done: make(chan struct{}),
 	}
 	go b.loop()
@@ -1197,25 +1359,25 @@ func (b *bridge) flush() {
 		if changed.Removed == nil {
 			changed.Removed = []string{}
 		}
-		b.out.send(event{Event: "tasks", Data: changed})
+		b.hub.emit(event{Event: "tasks", Data: changed})
 	}
 	if progress != nil {
-		b.out.send(event{Event: "progress", Data: progress})
+		b.hub.emit(event{Event: "progress", Data: progress})
 	}
 	if addProg != nil {
-		b.out.send(event{Event: "addProgress", Data: addProg})
+		b.hub.emit(event{Event: "addProgress", Data: addProg})
 	}
 	for _, p := range listProg {
-		b.out.send(event{Event: "listProgress", Data: p})
+		b.hub.emit(event{Event: "listProgress", Data: p})
 	}
 	for _, p := range scanProg {
-		b.out.send(event{Event: "tgScanProgress", Data: p})
+		b.hub.emit(event{Event: "tgScanProgress", Data: p})
 	}
 	if captcha {
-		b.out.send(event{Event: "captcha"})
+		b.hub.emit(event{Event: "captcha"})
 	}
 	if historyChanged {
-		b.out.send(event{Event: "historyChanged"})
+		b.hub.emit(event{Event: "historyChanged"})
 	}
 }
 
@@ -1275,7 +1437,7 @@ func (b *bridge) AddProgress(p core.AddProgress) {
 
 func (b *bridge) ListProgress(p core.ListProgress) {
 	if len(p.Entries) > 0 {
-		b.out.send(event{Event: "listProgress", Data: p})
+		b.hub.emit(event{Event: "listProgress", Data: p})
 		return
 	}
 	b.mu.Lock()

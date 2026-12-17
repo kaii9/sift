@@ -27,15 +27,18 @@ import (
 )
 
 type QualityOption struct {
-	Index    int    `json:"index"`
-	Label    string `json:"label"`
-	Tag      string `json:"tag"`
-	Format   string `json:"format"`
-	Kind     string `json:"kind"` // video | audio | gallery
-	Res      int    `json:"res"`
-	Size     int64  `json:"size"`
-	SizeText string `json:"sizeText"`
-	Convert  string `json:"convert"`
+	Index           int    `json:"index"`
+	Label           string `json:"label"`
+	Tag             string `json:"tag"`
+	Format          string `json:"format"`
+	Kind            string `json:"kind"` // video | audio | gallery
+	Res             int    `json:"res"`
+	ResolutionKnown bool   `json:"resolutionKnown"`
+	Size            int64  `json:"size"`
+	SizeText        string `json:"sizeText"`
+	Convert         string `json:"convert"`
+	AudioCodec      string `json:"audioCodec,omitempty"`
+	AudioLanguage   string `json:"audioLanguage,omitempty"`
 }
 
 type CollectionBrief struct {
@@ -74,6 +77,7 @@ type ParsedVideo struct {
 	ExtraHeaders     map[string]string `json:"-"`
 	ExtraCookies     []NetscapeCookie  `json:"-"`
 	BiliCID          int64             `json:"-"`
+	OrigLang         string            `json:"-"`
 	Sniffed          bool              `json:"-"`
 	PostMeta         PostMeta          `json:"-"`
 	GalleryImages    []GalleryImage    `json:"-"`
@@ -115,42 +119,45 @@ type ParsedCollection struct {
 }
 
 type MediaTask struct {
-	ID          string    `json:"id"`
-	NumericID   int64     `json:"numericId"`
-	Engine      string    `json:"engine"`
-	Title       string    `json:"title"`
-	Platform    string    `json:"platform"`
-	Uploader    string    `json:"uploader"`
-	URL         string    `json:"url"`
-	Thumbnail   string    `json:"thumbnail"`
-	ThumbKey    string    `json:"thumbKey"`
-	ThumbData   string    `json:"thumbData"`
-	Quality     string    `json:"quality"`
-	OptionLabel string    `json:"optionLabel"`
-	Kind        string    `json:"kind"`
-	Status      string    `json:"status"`
-	StatusText  string    `json:"statusText"`
-	Stage       string    `json:"stage"`
-	Progress    float64   `json:"progress"`
-	Speed       float64   `json:"speed"`
-	ETA         *float64  `json:"eta"`
-	Downloaded  int64     `json:"downloaded"`
-	Total       int64     `json:"total"`
-	Filepath    string    `json:"filepath"`
-	OutDir      string    `json:"outDir"`
-	PackageDir  string    `json:"packageDir,omitempty"`
-	HistoryID   int64     `json:"historyId,omitempty"`
-	FileExists  bool      `json:"fileExists"`
-	Error       string    `json:"error"`
-	NeedsLogin  bool      `json:"needsLogin"`
-	SaveCover   bool      `json:"saveCover"`
-	SaveSubs    bool      `json:"saveSubs"`
-	SaveDanmaku bool      `json:"saveDanmaku"`
-	Section     []float64 `json:"section"`
-	Extras      []string  `json:"extras"`
-	OwnedFiles  []string  `json:"ownedFiles,omitempty"`
-	Rev         int64     `json:"rev"`
-	BurnedPath  string    `json:"burnedPath"`
+	ID              string    `json:"id"`
+	NumericID       int64     `json:"numericId"`
+	Engine          string    `json:"engine"`
+	Title           string    `json:"title"`
+	Platform        string    `json:"platform"`
+	Uploader        string    `json:"uploader"`
+	URL             string    `json:"url"`
+	Thumbnail       string    `json:"thumbnail"`
+	ThumbKey        string    `json:"thumbKey"`
+	ThumbData       string    `json:"thumbData"`
+	Quality         string    `json:"quality"`
+	OptionLabel     string    `json:"optionLabel"`
+	Kind            string    `json:"kind"`
+	Status          string    `json:"status"`
+	StatusText      string    `json:"statusText"`
+	Stage           string    `json:"stage"`
+	Progress        float64   `json:"progress"`
+	Speed           float64   `json:"speed"`
+	ETA             *float64  `json:"eta"`
+	Downloaded      int64     `json:"downloaded"`
+	Total           int64     `json:"total"`
+	Filepath        string    `json:"filepath"`
+	OutDir          string    `json:"outDir"`
+	PackageDir      string    `json:"packageDir,omitempty"`
+	HistoryID       int64     `json:"historyId,omitempty"`
+	FileExists      bool      `json:"fileExists"`
+	Error           string    `json:"error"`
+	NeedsLogin      bool      `json:"needsLogin"`
+	SaveCover       bool      `json:"saveCover"`
+	SaveSubs        bool      `json:"saveSubs"`
+	SaveDanmaku     bool      `json:"saveDanmaku"`
+	Section         []float64 `json:"section"`
+	Extras          []string  `json:"extras"`
+	OwnedFiles      []string  `json:"ownedFiles,omitempty"`
+	Rev             int64     `json:"rev"`
+	BurnedPath      string    `json:"burnedPath"`
+	ClientRequestID string    `json:"clientRequestId,omitempty"`
+	SubtitleStatus  string    `json:"subtitleStatus,omitempty"`
+	Warnings        []string  `json:"warnings,omitempty"`
 
 	// Internal execution fields
 	vkey           string
@@ -167,6 +174,7 @@ type MediaTask struct {
 	extraHeaders   map[string]string
 	extraCookies   []NetscapeCookie
 	biliCID        int64
+	origLang       string
 	postMeta       PostMeta
 	galleryImages  []GalleryImage
 	nativeStreams  []DirectStream
@@ -219,12 +227,20 @@ type MediaEngine struct {
 	closing     bool
 	workers     sync.WaitGroup
 
-	baseCtx   context.Context
-	stopBase  context.CancelFunc
-	limiter   *DynamicLimiter
-	parseSem  chan struct{}
-	ytdlpVer  string
-	ffmpegVer string
+	baseCtx      context.Context
+	stopBase     context.CancelFunc
+	limiter      *DynamicLimiter
+	parseSem     chan struct{}
+	ytdlpVer     string
+	ffmpegVer    string
+	ffmpegFinder func() string
+}
+
+func (m *MediaEngine) findFFmpeg() string {
+	if m.ffmpegFinder != nil {
+		return m.ffmpegFinder()
+	}
+	return FindBinary("ffmpeg")
 }
 
 func NewMediaEngine(
@@ -275,8 +291,11 @@ func (m *MediaEngine) SetMaxConcurrent(n int) {
 func (m *MediaEngine) Shutdown() {
 	m.mu.Lock()
 	m.closing = true
-	m.stopBase()
+	stopBase := m.stopBase
 	m.mu.Unlock()
+	if stopBase != nil {
+		stopBase()
+	}
 	m.workers.Wait()
 }
 
@@ -346,7 +365,38 @@ type ParseExtra struct {
 	Page    string            `json:"page,omitempty"`
 }
 
+// ParseOptions configures parse execution, including side-effect-free preview and event isolation.
+type ParseOptions struct {
+	Probe         bool
+	Extra         *ParseExtra
+	ReadOnly      bool
+	IsolateEvents bool
+}
+
+func parseEventPayload(jobID, rawURL string, opts ParseOptions, fields map[string]any) map[string]any {
+	out := make(map[string]any, len(fields)+4)
+	out["jobId"] = jobID
+	out["url"] = rawURL
+	if opts.ReadOnly {
+		out["readOnly"] = true
+	}
+	if opts.IsolateEvents || opts.ReadOnly {
+		out["isolated"] = true
+	}
+	for k, v := range fields {
+		out[k] = v
+	}
+	return out
+}
+
 func (m *MediaEngine) SubmitParse(urls []string, probe bool, extra *ParseExtra) (string, []string) {
+	return m.SubmitParseWithOptions(urls, ParseOptions{
+		Probe: probe,
+		Extra: extra,
+	})
+}
+
+func (m *MediaEngine) SubmitParseWithOptions(urls []string, opts ParseOptions) (string, []string) {
 	jobID := fmt.Sprintf("job-%d", m.seq.Add(1))
 	clean := make([]string, 0, len(urls))
 	for _, u := range urls {
@@ -364,33 +414,35 @@ func (m *MediaEngine) SubmitParse(urls []string, probe bool, extra *ParseExtra) 
 			case <-m.baseCtx.Done():
 				return
 			}
-			m.parseOne(jobID, u, probe, extra)
+			m.parseOne(jobID, u, opts)
 		}()
 	}
 	return jobID, clean
 }
 
-func (m *MediaEngine) parseOne(jobID, rawURL string, probe bool, extra *ParseExtra) {
+func (m *MediaEngine) parseOne(jobID, rawURL string, opts ParseOptions) {
+	extra := opts.Extra
 	s := m.settings.Get()
 
 	// 1. Check native Bilibili UP / Favorites / Series list first
 	if extra == nil && m.bili != nil && m.bili.IsListURL(rawURL) {
-		m.emit("parseStatus", map[string]any{"jobId": jobID, "url": rawURL, "text": "正在读取 B站 列表…"})
+		m.emit("parseStatus", parseEventPayload(jobID, rawURL, opts, map[string]any{"text": "正在读取 B站 列表…"}))
 		col, err := m.bili.FetchListCollection(m.baseCtx, rawURL, s.Proxy)
 		if err != nil {
-			m.emit("parseError", map[string]any{
-				"jobId": jobID, "url": rawURL,
+			m.emit("parseError", parseEventPayload(jobID, rawURL, opts, map[string]any{
 				"message": "读取 B站 列表失败：" + err.Error(), "raw": err.Error(),
 				"needsLogin": strings.Contains(err.Error(), "登录"), "looksOutdated": false, "sniffable": false,
-			})
+			}))
 			return
 		}
 		colID := fmt.Sprintf("col-%d", m.seq.Add(1))
 		col.CollectionID = colID
-		m.mu.Lock()
-		m.collections[colID] = col
-		m.mu.Unlock()
-		m.emit("parseCollection", map[string]any{"jobId": jobID, "url": rawURL, "collection": col})
+		if !opts.ReadOnly {
+			m.mu.Lock()
+			m.collections[colID] = col
+			m.mu.Unlock()
+		}
+		m.emit("parseCollection", parseEventPayload(jobID, rawURL, opts, map[string]any{"collection": col}))
 		return
 	}
 
@@ -407,19 +459,18 @@ func (m *MediaEngine) parseOne(jobID, rawURL string, probe bool, extra *ParseExt
 		ncancel()
 		if nerr == nil && nres != nil {
 			v := m.buildParsedVideoFromNative(rawURL, nres, extra)
-			m.publishParsedVideo(jobID, rawURL, v, s.Proxy)
+			m.publishParsedVideo(jobID, rawURL, v, s.Proxy, opts)
 			return
 		}
 		if nerr != nil {
 			preNativeErr = nerr
 			// Kuaishou is not supported by yt-dlp at all: report clear error immediately
 			if reKuaishouURL.MatchString(rawURL) {
-				m.emit("parseError", map[string]any{
-					"jobId": jobID, "url": rawURL,
+				m.emit("parseError", parseEventPayload(jobID, rawURL, opts, map[string]any{
 					"message": nerr.Error(), "raw": Redact(nerr.Error()),
 					"needsLogin":    strings.Contains(nerr.Error(), "登录") || strings.Contains(nerr.Error(), "验证"),
 					"looksOutdated": false, "sniffable": true,
-				})
+				}))
 				return
 			}
 		}
@@ -434,15 +485,14 @@ func (m *MediaEngine) parseOne(jobID, rawURL string, probe bool, extra *ParseExt
 			fcancel()
 			if ferr == nil && fres != nil {
 				v := m.buildParsedVideoFromNative(rawURL, fres, extra)
-				m.publishParsedVideo(jobID, rawURL, v, s.Proxy)
+				m.publishParsedVideo(jobID, rawURL, v, s.Proxy, opts)
 				return
 			}
 		}
-		m.emit("parseError", map[string]any{
-			"jobId": jobID, "url": rawURL,
+		m.emit("parseError", parseEventPayload(jobID, rawURL, opts, map[string]any{
 			"message": "未找到 yt-dlp 解析工具（请确认打包完整或已安装 yt-dlp）",
 			"raw":     "yt-dlp not found", "needsLogin": false, "looksOutdated": false, "sniffable": false,
-		})
+		}))
 		return
 	}
 
@@ -500,35 +550,31 @@ func (m *MediaEngine) parseOne(jobID, rawURL string, probe bool, extra *ParseExt
 			fcancel()
 			if ferr == nil && fres != nil {
 				v := m.buildParsedVideoFromNative(rawURL, fres, extra)
-				m.publishParsedVideo(jobID, rawURL, v, s.Proxy)
+				m.publishParsedVideo(jobID, rawURL, v, s.Proxy, opts)
 				return
 			}
 			// Check whether an extensionless HTTP link actually serves a direct downloadable file
 			if okDirect, fname, fsize := ProbeDirectHTTPFile(m.baseCtx, rawURL, s.Proxy); okDirect {
-				m.emit("directFileDetected", map[string]any{
-					"jobId":    jobID,
-					"url":      rawURL,
+				m.emit("directFileDetected", parseEventPayload(jobID, rawURL, opts, map[string]any{
 					"fileName": fname,
 					"size":     fsize,
-				})
+				}))
 				return
 			}
 		}
 		if preNativeErr != nil {
-			m.emit("parseError", map[string]any{
-				"jobId": jobID, "url": rawURL,
+			m.emit("parseError", parseEventPayload(jobID, rawURL, opts, map[string]any{
 				"message": preNativeErr.Error(), "raw": Redact(preNativeErr.Error()),
 				"needsLogin":    strings.Contains(preNativeErr.Error(), "登录") || strings.Contains(preNativeErr.Error(), "cookie"),
 				"looksOutdated": false, "sniffable": true,
-			})
+			}))
 			return
 		}
 		msg, needsLogin, looksOutdated, sniffable := classifyYtdlpError(rawErr, rawURL, extra != nil)
-		m.emit("parseError", map[string]any{
-			"jobId": jobID, "url": rawURL,
+		m.emit("parseError", parseEventPayload(jobID, rawURL, opts, map[string]any{
 			"message": msg, "raw": Redact(rawErr),
 			"needsLogin": needsLogin, "looksOutdated": looksOutdated, "sniffable": sniffable,
-		})
+		}))
 	}
 
 	if err != nil && (len(trimmedOut) == 0 || bytes.Equal(trimmedOut, []byte("null"))) {
@@ -576,10 +622,10 @@ func (m *MediaEngine) parseOne(jobID, rawURL string, probe bool, extra *ParseExt
 			})
 		}
 		if len(refs) == 0 {
-			m.emit("parseError", map[string]any{
-				"jobId": jobID, "url": rawURL, "message": "播放列表为空", "raw": "",
+			m.emit("parseError", parseEventPayload(jobID, rawURL, opts, map[string]any{
+				"message": "播放列表为空", "raw": "",
 				"needsLogin": false, "looksOutdated": false, "sniffable": false,
-			})
+			}))
 			return
 		}
 		colID := fmt.Sprintf("col-%d", m.seq.Add(1))
@@ -592,35 +638,39 @@ func (m *MediaEngine) parseOne(jobID, rawURL string, probe bool, extra *ParseExt
 			Summary:      fmt.Sprintf("共 %d 项", len(refs)),
 			Entries:      refs,
 		}
-		m.mu.Lock()
-		m.collections[colID] = col
-		m.mu.Unlock()
-		m.emit("parseCollection", map[string]any{"jobId": jobID, "url": rawURL, "collection": col})
+		if !opts.ReadOnly {
+			m.mu.Lock()
+			m.collections[colID] = col
+			m.mu.Unlock()
+		}
+		m.emit("parseCollection", parseEventPayload(jobID, rawURL, opts, map[string]any{"collection": col}))
 		return
 	}
 
 	video := m.buildParsedVideo(rawURL, &info, s, extra)
-	m.publishParsedVideo(jobID, rawURL, video, s.Proxy)
+	m.publishParsedVideo(jobID, rawURL, video, s.Proxy, opts)
 }
 
-func (m *MediaEngine) publishParsedVideo(jobID, rawURL string, video *ParsedVideo, proxy string) {
-	m.mu.Lock()
-	m.videos[video.VideoID] = video
-	m.mu.Unlock()
+func (m *MediaEngine) publishParsedVideo(jobID, rawURL string, video *ParsedVideo, proxy string, opts ParseOptions) {
+	if !opts.ReadOnly {
+		m.mu.Lock()
+		m.videos[video.VideoID] = video
+		m.mu.Unlock()
 
-	optTag := ""
-	if len(video.Options) > 0 {
-		optTag = video.Options[0].Tag
+		optTag := ""
+		if len(video.Options) > 0 {
+			optTag = video.Options[0].Tag
+		}
+		_, _ = m.hist.AddParse(
+			"video", video.VKey, video.Title, video.Platform, video.Uploader, video.WebpageURL,
+			optTag, video.GalleryCount, 0, video.Thumbnail, video.ContentType,
+		)
 	}
-	_, _ = m.hist.AddParse(
-		"video", video.VKey, video.Title, video.Platform, video.Uploader, video.WebpageURL,
-		optTag, video.GalleryCount, 0, video.Thumbnail, video.ContentType,
-	)
 
-	m.emit("parseResult", map[string]any{"jobId": jobID, "url": rawURL, "video": video})
+	m.emit("parseResult", parseEventPayload(jobID, rawURL, opts, map[string]any{"video": video}))
 
-	// Async background thumbnail fetch & cache push
-	if video.Thumbnail != "" && video.ThumbData == "" {
+	// Async background thumbnail fetch & cache push (skipped for read-only previews)
+	if !opts.ReadOnly && video.Thumbnail != "" && video.ThumbData == "" {
 		go func(v *ParsedVideo, p string) {
 			res := m.thumbs.Fetch(m.baseCtx, v.Thumbnail, v.WebpageURL, v.ThumbKey, "", p)
 			if res.DataURI != "" {
@@ -688,20 +738,22 @@ func (m *MediaEngine) buildParsedVideoFromNative(rawURL string, res *NativeExtra
 }
 
 type ytdlpFormat struct {
-	FormatID   string  `json:"format_id"`
-	Ext        string  `json:"ext"`
-	VCodec     string  `json:"vcodec"`
-	ACodec     string  `json:"acodec"`
-	Width      int     `json:"width"`
-	Height     int     `json:"height"`
-	FPS        float64 `json:"fps"`
-	TBR        float64 `json:"tbr"`
-	VBR        float64 `json:"vbr"`
-	ABR        float64 `json:"abr"`
-	Filesize   int64   `json:"filesize"`
-	FilesizeAp int64   `json:"filesize_approx"`
-	DynamicRng string  `json:"dynamic_range"`
-	FormatNote string  `json:"format_note"`
+	FormatID      string  `json:"format_id"`
+	Ext           string  `json:"ext"`
+	VCodec        string  `json:"vcodec"`
+	ACodec        string  `json:"acodec"`
+	Language      string  `json:"language"`
+	AudioChannels int     `json:"audio_channels"`
+	Width         int     `json:"width"`
+	Height        int     `json:"height"`
+	FPS           float64 `json:"fps"`
+	TBR           float64 `json:"tbr"`
+	VBR           float64 `json:"vbr"`
+	ABR           float64 `json:"abr"`
+	Filesize      int64   `json:"filesize"`
+	FilesizeAp    int64   `json:"filesize_approx"`
+	DynamicRng    string  `json:"dynamic_range"`
+	FormatNote    string  `json:"format_note"`
 }
 
 type ytdlpInfo struct {
@@ -720,6 +772,7 @@ type ytdlpInfo struct {
 	Formats           []ytdlpFormat          `json:"formats"`
 	Subtitles         map[string]any         `json:"subtitles"`
 	AutomaticCaptions map[string]any         `json:"automatic_captions"`
+	Language          string                 `json:"language"`
 	Entries           []ytdlpInfo            `json:"entries"`
 	CID               int64                  `json:"cid"`
 }
@@ -761,10 +814,17 @@ func (m *MediaEngine) buildParsedVideo(rawURL string, info *ytdlpInfo, s Setting
 	tKey := ThumbKey(firstNonEmpty(thumb, pageURL))
 	tData := m.thumbs.ReadCached(tKey)
 
-	subCount := len(info.Subtitles)
+	subCount := 0
+	for k := range info.Subtitles {
+		kl := strings.ToLower(strings.TrimSpace(k))
+		if kl == "danmaku" || kl == "live_chat" {
+			continue
+		}
+		subCount++
+	}
 	if subCount == 0 && len(info.AutomaticCaptions) > 0 {
 		for k := range info.AutomaticCaptions {
-			if strings.HasPrefix(k, "zh") || strings.HasPrefix(k, "en") {
+			if strings.HasPrefix(k, "zh") || strings.HasPrefix(k, "en") || strings.HasPrefix(k, "ai-") {
 				subCount++
 			}
 		}
@@ -800,6 +860,7 @@ func (m *MediaEngine) buildParsedVideo(rawURL string, info *ytdlpInfo, s Setting
 		ExtraHeaders:     extraHeaders,
 		ExtraCookies:     extraCookies,
 		BiliCID:          info.CID,
+		OrigLang:         strings.TrimSpace(info.Language),
 		Sniffed:          extra != nil,
 	}
 }
@@ -878,15 +939,53 @@ func resLabel(h int) string {
 	}
 }
 
-func buildQualityOptions(info *ytdlpInfo, codecPref string, showHDR bool) []QualityOption {
-	var bestAudio *ytdlpFormat
-	for i := range info.Formats {
-		f := &info.Formats[i]
-		if (f.VCodec == "" || f.VCodec == "none") && f.ACodec != "" && f.ACodec != "none" {
-			if bestAudio == nil || f.ABR > bestAudio.ABR || (f.ABR == bestAudio.ABR && f.TBR > bestAudio.TBR) {
-				bestAudio = f
-			}
+func audioCodecName(codec string) string {
+	switch c := strings.ToLower(codec); {
+	case strings.HasPrefix(c, "mp4a.40."), c == "aac":
+		return "AAC"
+	case c == "opus":
+		return "Opus"
+	default:
+		return strings.ToUpper(codec)
+	}
+}
+
+// Keep the original best track first for video merging and MP3 extraction.
+// For each language, codec and channel count, offer the highest bitrate.
+func audioTracks(formats []ytdlpFormat) []ytdlpFormat {
+	var tracks []ytdlpFormat
+	for _, f := range formats {
+		if f.FormatID != "" && (f.VCodec == "" || f.VCodec == "none") && f.ACodec != "" && f.ACodec != "none" {
+			tracks = append(tracks, f)
 		}
+	}
+	sort.SliceStable(tracks, func(i, j int) bool {
+		if tracks[i].ABR == tracks[j].ABR {
+			return tracks[i].TBR > tracks[j].TBR
+		}
+		return tracks[i].ABR > tracks[j].ABR
+	})
+	type key struct {
+		language, codec string
+		channels        int
+	}
+	seen := map[key]bool{}
+	unique := tracks[:0]
+	for _, f := range tracks {
+		k := key{f.Language, audioCodecName(f.ACodec), f.AudioChannels}
+		if !seen[k] {
+			unique = append(unique, f)
+			seen[k] = true
+		}
+	}
+	return unique
+}
+
+func buildQualityOptions(info *ytdlpInfo, codecPref string, showHDR bool) []QualityOption {
+	tracks := audioTracks(info.Formats)
+	var bestAudio *ytdlpFormat
+	if len(tracks) > 0 {
+		bestAudio = &tracks[0]
 	}
 	audioSize := int64(0)
 	if bestAudio != nil {
@@ -1004,53 +1103,62 @@ func buildQualityOptions(info *ytdlpInfo, codecPref string, showHDR bool) []Qual
 			parts = append(parts, szTxt)
 		}
 		opts = append(opts, QualityOption{
-			Index:    len(opts),
-			Label:    strings.Join(parts, " · "),
-			Tag:      tag,
-			Format:   fmtSpec,
-			Kind:     "video",
-			Res:      b.k.res,
-			Size:     totalSz,
-			SizeText: szTxt,
+			Index:           len(opts),
+			Label:           strings.Join(parts, " · "),
+			Tag:             tag,
+			Format:          fmtSpec,
+			Kind:            "video",
+			Res:             b.k.res,
+			ResolutionKnown: b.k.res > 0,
+			Size:            totalSz,
+			SizeText:        szTxt,
 		})
 	}
 
 	if len(opts) == 0 {
 		opts = append(opts, QualityOption{
-			Index:  0,
-			Label:  "最佳画质（自动合并）",
-			Tag:    "最佳画质",
-			Format: "bestvideo+bestaudio/best",
-			Kind:   "video",
-			Res:    1080,
+			Index:           0,
+			Label:           "最佳画质（自动合并）",
+			Tag:             "最佳画质",
+			Format:          "bestvideo+bestaudio/best",
+			Kind:            "video",
+			Res:             0,
+			ResolutionKnown: false,
 		})
 	}
 
-	// Audio-only options
-	if bestAudio != nil {
-		szTxt := fmtBytes(audioSize)
-		m4aLabel := "仅音频 · 原轨"
-		if szTxt != "" {
-			m4aLabel += " · " + szTxt
+	// Keep the legacy best-audio and MP3 indices stable. Extra tracks follow.
+	for i, track := range tracks {
+		codec := audioCodecName(track.ACodec)
+		size := formatSizeBytes(track, info.Duration)
+		sizeText := fmtBytes(size)
+		parts := []string{"仅音频", codec}
+		if track.Language != "" {
+			parts = append(parts, track.Language)
+		}
+		if track.AudioChannels > 0 {
+			parts = append(parts, fmt.Sprintf("%dch", track.AudioChannels))
+		}
+		if track.ABR > 0 {
+			parts = append(parts, fmt.Sprintf("%.0f kbps", track.ABR))
+		}
+		if sizeText != "" {
+			parts = append(parts, sizeText)
+		}
+		tag := "仅音频"
+		if i > 0 {
+			tag = fmt.Sprintf("音频 %s %d", codec, i+1)
 		}
 		opts = append(opts, QualityOption{
-			Index:    len(opts),
-			Label:    m4aLabel,
-			Tag:      "仅音频",
-			Format:   bestAudio.FormatID,
-			Kind:     "audio",
-			Size:     audioSize,
-			SizeText: szTxt,
+			Index: len(opts), Label: strings.Join(parts, " · "), Tag: tag, Format: track.FormatID,
+			Kind: "audio", Size: size, SizeText: sizeText, AudioCodec: codec, AudioLanguage: track.Language,
 		})
-		opts = append(opts, QualityOption{
-			Index:   len(opts),
-			Label:   "仅音频 · MP3",
-			Tag:     "MP3",
-			Format:  bestAudio.FormatID,
-			Kind:    "audio",
-			Size:    audioSize,
-			Convert: "mp3",
-		})
+		if i == 0 {
+			opts = append(opts, QualityOption{
+				Index: len(opts), Label: "仅音频 · MP3", Tag: "MP3", Format: track.FormatID,
+				Kind: "audio", Size: size, Convert: "mp3", AudioLanguage: track.Language,
+			})
+		}
 	}
 	return opts
 }
@@ -1100,20 +1208,45 @@ func classifyYtdlpError(raw, rawURL string, isExtra bool) (msg string, needsLogi
 // ---------------------------------------------------------------- Download Queue
 
 type DownloadRequest struct {
-	VideoID     string    `json:"videoId"`
-	OptionIndex int       `json:"optionIndex"`
-	OutDir      string    `json:"outDir"`
-	SaveCover   *bool     `json:"saveCover"`
-	SaveSubs    *bool     `json:"saveSubs"`
-	SaveDanmaku *bool     `json:"saveDanmaku"`
-	Overwrite   bool      `json:"overwrite"`
-	Section     []float64 `json:"section"`
-	Precise     bool      `json:"precise"`
-	CloudUpload *bool     `json:"cloudUpload"`
+	VideoID         string    `json:"videoId"`
+	OptionIndex     int       `json:"optionIndex"`
+	OutDir          string    `json:"outDir"`
+	SaveCover       *bool     `json:"saveCover"`
+	SaveSubs        *bool     `json:"saveSubs"`
+	SaveDanmaku     *bool     `json:"saveDanmaku"`
+	Overwrite       bool      `json:"overwrite"`
+	Section         []float64 `json:"section"`
+	Precise         bool      `json:"precise"`
+	CloudUpload     *bool     `json:"cloudUpload"`
+	ClientRequestID string    `json:"clientRequestId,omitempty"`
+}
+
+func (m *MediaEngine) findTaskByClientRequestIDLocked(reqID string) *MediaTask {
+	if reqID == "" {
+		return nil
+	}
+	for _, id := range m.taskOrder {
+		if t := m.tasks[id]; t != nil && t.ClientRequestID == reqID {
+			return t
+		}
+	}
+	return nil
 }
 
 func (m *MediaEngine) AddDownload(req DownloadRequest) (*MediaTask, error) {
+	clientReqID := strings.TrimSpace(req.ClientRequestID)
+	if len(clientReqID) > 128 {
+		return nil, errors.New("clientRequestId 长度不能超过 128 字符")
+	}
+
 	m.mu.RLock()
+	if clientReqID != "" {
+		if existing := m.findTaskByClientRequestIDLocked(clientReqID); existing != nil {
+			cp := snapshotTaskLocked(existing)
+			m.mu.RUnlock()
+			return &cp, nil
+		}
+	}
 	parsed := m.videos[req.VideoID]
 	if parsed == nil {
 		m.mu.RUnlock()
@@ -1125,6 +1258,23 @@ func (m *MediaEngine) AddDownload(req DownloadRequest) (*MediaTask, error) {
 		return nil, errors.New("所选清晰度无效")
 	}
 	opt := video.Options[req.OptionIndex]
+	var section []float64
+	if len(req.Section) > 0 {
+		if len(req.Section) != 2 ||
+			math.IsNaN(req.Section[0]) || math.IsNaN(req.Section[1]) ||
+			math.IsInf(req.Section[0], 0) || math.IsInf(req.Section[1], 0) ||
+			req.Section[0] < 0 || req.Section[1] <= req.Section[0] {
+			return nil, errors.New("无效的截取时间区间")
+		}
+		if opt.Kind == "gallery" || strings.HasPrefix(opt.Format, "gallery") {
+			return nil, errors.New("图文帖子不支持时间片段截取")
+		}
+		if video.Duration > 0 && req.Section[0] >= video.Duration {
+			return nil, fmt.Errorf("截取起点 %.1fs 超出视频总时长 %.1fs", req.Section[0], video.Duration)
+		}
+		section = []float64{req.Section[0], req.Section[1]}
+	}
+
 	s := m.settings.Get()
 	outDir := strings.TrimSpace(req.OutDir)
 	if outDir == "" {
@@ -1142,7 +1292,7 @@ func (m *MediaEngine) AddDownload(req DownloadRequest) (*MediaTask, error) {
 
 	kindLabel := "视频"
 	switch {
-	case len(req.Section) == 2 && req.Section[1] > req.Section[0] && req.Section[0] >= 0:
+	case len(section) == 2:
 		kindLabel = "视频片段"
 	case opt.Kind == "audio":
 		kindLabel = "音频"
@@ -1190,52 +1340,52 @@ func (m *MediaEngine) AddDownload(req DownloadRequest) (*MediaTask, error) {
 
 	numID := m.seq.Add(1)
 	qualTag := opt.Tag
-	var section []float64
-	if len(req.Section) == 2 && req.Section[1] > req.Section[0] && req.Section[0] >= 0 {
-		section = []float64{req.Section[0], req.Section[1]}
+	if len(section) == 2 {
 		qualTag = fmt.Sprintf("%s [片段 %s-%s]", opt.Tag, fmtSecTag(section[0]), fmtSecTag(section[1]))
 	}
 
 	task := &MediaTask{
-		ID:             fmt.Sprintf("vid-%d", numID),
-		NumericID:      numID,
-		Engine:         "media",
-		Title:          video.Title,
-		Platform:       video.Platform,
-		Uploader:       video.Uploader,
-		URL:            video.URL,
-		Thumbnail:      video.Thumbnail,
-		ThumbKey:       video.ThumbKey,
-		ThumbData:      video.ThumbData,
-		Quality:        qualTag,
-		OptionLabel:    opt.Label,
-		Kind:           opt.Kind,
-		Status:         "queued",
-		Rev:            1,
-		StatusText:     statusTextMap["queued"],
-		Total:          opt.Size,
-		OutDir:         pkgDir,
-		PackageDir:     pkgDir,
-		FileExists:     true,
-		SaveCover:      saveCover,
-		SaveSubs:       saveSubs,
-		SaveDanmaku:    saveDanmaku,
-		Section:        section,
-		Extras:         []string{},
-		vkey:           video.VKey,
-		option:         opt,
-		precise:        req.Precise,
-		overwrite:      req.Overwrite,
-		cloudUpload:    cloudUp,
-		extraHeaders:   video.ExtraHeaders,
-		extraCookies:   video.ExtraCookies,
-		biliCID:        video.BiliCID,
-		postMeta:       video.PostMeta,
-		galleryImages:  video.GalleryImages,
-		nativeStreams:  video.NativeStreams,
-		nativeBGM:      video.NativeBGM,
-		outputSettings: captureOutputSettings(s),
-		sniffed:        video.Sniffed,
+		ID:              fmt.Sprintf("vid-%d", numID),
+		NumericID:       numID,
+		Engine:          "media",
+		Title:           video.Title,
+		Platform:        video.Platform,
+		Uploader:        video.Uploader,
+		URL:             video.URL,
+		Thumbnail:       video.Thumbnail,
+		ThumbKey:        video.ThumbKey,
+		ThumbData:       video.ThumbData,
+		Quality:         qualTag,
+		OptionLabel:     opt.Label,
+		Kind:            opt.Kind,
+		Status:          "queued",
+		Rev:             1,
+		StatusText:      statusTextMap["queued"],
+		Total:           opt.Size,
+		OutDir:          pkgDir,
+		PackageDir:      pkgDir,
+		FileExists:      true,
+		SaveCover:       saveCover,
+		SaveSubs:        saveSubs,
+		SaveDanmaku:     saveDanmaku,
+		Section:         section,
+		Extras:          []string{},
+		ClientRequestID: clientReqID,
+		vkey:            video.VKey,
+		option:          opt,
+		precise:         req.Precise,
+		overwrite:       req.Overwrite,
+		cloudUpload:     cloudUp,
+		extraHeaders:    video.ExtraHeaders,
+		extraCookies:    video.ExtraCookies,
+		biliCID:         video.BiliCID,
+		origLang:        video.OrigLang,
+		postMeta:        video.PostMeta,
+		galleryImages:   video.GalleryImages,
+		nativeStreams:   video.NativeStreams,
+		nativeBGM:       video.NativeBGM,
+		outputSettings:  captureOutputSettings(s),
+		sniffed:         video.Sniffed,
 	}
 
 	if i, native := nativeStreamIndex(opt.Format); native && i < len(video.NativeStreams) {
@@ -1247,6 +1397,14 @@ func (m *MediaEngine) AddDownload(req DownloadRequest) (*MediaTask, error) {
 		m.mu.Unlock()
 		_ = os.Remove(pkgDir)
 		return nil, errors.New("下载引擎正在退出")
+	}
+	if clientReqID != "" {
+		if existing := m.findTaskByClientRequestIDLocked(clientReqID); existing != nil {
+			cp := snapshotTaskLocked(existing)
+			m.mu.Unlock()
+			_ = os.Remove(pkgDir)
+			return &cp, nil
+		}
 	}
 	m.tasks[numID] = task
 	m.taskOrder = append([]int64{numID}, m.taskOrder...)
@@ -1645,6 +1803,7 @@ func snapshotTaskLocked(t *MediaTask) MediaTask {
 	cp.Section = slices.Clone(t.Section)
 	cp.Extras = slices.Clone(t.Extras)
 	cp.OwnedFiles = slices.Clone(t.OwnedFiles)
+	cp.Warnings = slices.Clone(t.Warnings)
 	cp.removedOutputs = slices.Clone(t.removedOutputs)
 	if t.ETA != nil {
 		eta := *t.ETA
@@ -1721,6 +1880,7 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 		}
 	}
 	if t.nativeOutput != nil && t.nativeOutput.finalizedIn(t.PackageDir) {
+		_ = os.Remove(t.nativeOutput.Path + ".src.part")
 		m.finishMediaTask(t, t.nativeOutput.Path, t.nativeOutput.Size, t.Kind, 0, s)
 		return
 	}
@@ -1975,16 +2135,53 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 		m.mu.Unlock()
 		m.emitTask(t, true)
 
-		savedSubs, rateLimited := m.downloadSubtitlesBestEffort(ctx, t, s, finalPath, ytdlp, ffDir, ckFile, effProxy, rt)
-		if len(savedSubs) > 0 {
-			m.mu.Lock()
-			t.Extras = append(t.Extras, savedSubs...)
-			t.Rev++
-			m.mu.Unlock()
-		} else if rateLimited {
+		subRes := m.downloadSubtitlesBestEffort(ctx, t, s, finalPath, ytdlp, ffDir, ckFile, effProxy, rt)
+		var subStatus string
+		var subWarn string
+		switch {
+		case len(subRes.Saved) > 0:
+			subStatus = "saved"
+			if len(subRes.Failed) > 0 {
+				subWarn = fmt.Sprintf("部分片段字幕时间轴对齐失败（已丢弃 %d 个未对齐字幕文件）：%s", len(subRes.Failed), strings.Join(subRes.Failed, "；"))
+			}
+		case len(subRes.Failed) > 0:
+			subStatus = "align_failed"
+			subWarn = fmt.Sprintf("片段字幕时间轴对齐失败（已丢弃 %d 个未对齐字幕文件，完整保留视频本体）：%s", len(subRes.Failed), strings.Join(subRes.Failed, "；"))
+		case subRes.NeedsLogin:
+			subStatus = "needs_login"
+			subWarn = "外挂字幕需登录账号后获取，请在右上角「账号中心」登录后重试（视频本体已完整保留）"
+			if t.Platform == "B站" || t.Platform == "B站番剧" {
+				subWarn = "B站外挂/AI 字幕需登录 B站账号后获取，请在右上角「账号中心」扫码登录后重试（视频本体已完整保留）"
+			}
+		case subRes.RateLimited:
+			subStatus = "rate_limited"
+			subWarn = "字幕抓取触发平台限流 (429)，已跳过字幕并完整保留视频本体；如需 YouTube 字幕建议在账号中心登录或切换代理节点"
+		case subRes.EmptyInClip > 0:
+			subStatus = "empty_in_clip"
+			subWarn = "所选片段时间范围内没有匹配的字幕条目，已完整保留视频本体"
+		default:
+			subStatus = "none"
+		}
+
+		m.mu.Lock()
+		if len(subRes.Saved) > 0 {
+			t.Extras = append(t.Extras, subRes.Saved...)
+		}
+		t.SubtitleStatus = subStatus
+		if subWarn != "" {
+			t.Warnings = append(t.Warnings, subWarn)
+		}
+		t.Rev++
+		m.mu.Unlock()
+
+		if subWarn != "" {
+			level := "warn"
+			if subStatus == "empty_in_clip" {
+				level = "info"
+			}
 			m.emit("log", map[string]any{
-				"level":   "warn",
-				"message": "字幕抓取触发平台限流 (429)，已跳过字幕并完整保留视频本体；如需 YouTube 字幕建议在账号中心登录或切换代理节点",
+				"level":   level,
+				"message": subWarn,
 			})
 		}
 	}
@@ -2064,89 +2261,212 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 	m.finishMediaTask(t, finalPath, fsize, ctype, 0, s)
 }
 
+type subtitleDownloadResult struct {
+	Saved       []string
+	RateLimited bool
+	NeedsLogin  bool
+	EmptyInClip int
+	Failed      []string
+}
+
+func sanitizeSubLangCode(lang string) string {
+	s := strings.TrimSpace(lang)
+	if s == "" || len(s) > 16 {
+		return ""
+	}
+	for _, r := range s {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return ""
+		}
+	}
+	return s
+}
+
+// buildSubtitleLangSelectors returns separate yt-dlp --sub-langs selectors for:
+//   - manualLangs (Pass 1, --write-subs only): exact language codes including Bilibili's ai-zh/ai-en
+//     without using "zh.*" wildcards that match 40+ YouTube auto-translated tracks and trigger HTTP 429.
+//   - autoLangs (Pass 2, --write-auto-subs fallback only): tightly scoped exact codes (never "all" or "zh.*")
+//     so YouTube auto-caption fallback never floods requests.
+func buildSubtitleLangSelectors(mode, origLang string) (manualLangs, autoLangs string) {
+	orig := sanitizeSubLangCode(origLang)
+	appendUnique := func(base []string, extra string) []string {
+		if extra == "" {
+			return base
+		}
+		for _, item := range base {
+			if strings.EqualFold(item, extra) {
+				return base
+			}
+		}
+		return append(base, extra)
+	}
+
+	switch mode {
+	case "zh":
+		manual := []string{"zh-Hans", "zh-Hant", "zh-CN", "zh-TW", "zh-HK", "zh", "ai-zh", "-live_chat", "-danmaku"}
+		auto := []string{"zh-Hans", "zh-Hant", "zh-CN", "zh-TW", "zh-orig", "ai-zh", "-live_chat", "-danmaku"}
+		return strings.Join(manual, ","), strings.Join(auto, ",")
+	case "all":
+		manual := []string{"all", "-live_chat", "-danmaku"}
+		auto := []string{"zh-Hans", "zh-Hant", "zh-CN", "zh-TW", "zh-orig", "en-orig", "en", "ai-zh", "ai-en"}
+		auto = appendUnique(auto, orig)
+		auto = append(auto, "-live_chat", "-danmaku")
+		return strings.Join(manual, ","), strings.Join(auto, ",")
+	default: // zh_orig
+		manual := []string{"zh-Hans", "zh-Hant", "zh-CN", "zh-TW", "zh-HK", "zh", "ai-zh", "en", "en-US", "en-GB", "en-orig", "ai-en"}
+		manual = appendUnique(manual, orig)
+		manual = append(manual, "-live_chat", "-danmaku")
+
+		auto := []string{"zh-Hans", "zh-Hant", "zh-CN", "zh-TW", "zh-orig", "en-orig", "en", "ai-zh", "ai-en"}
+		auto = appendUnique(auto, orig)
+		auto = append(auto, "-live_chat", "-danmaku")
+		return strings.Join(manual, ","), strings.Join(auto, ",")
+	}
+}
+
+func scanSubtitleFiles(dir, basePrefix string) []string {
+	var files []string
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if !strings.HasPrefix(name, basePrefix) {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(name))
+		if ext == ".srt" || ext == ".vtt" || ext == ".ass" || ext == ".lrc" {
+			files = append(files, filepath.Join(dir, name))
+		}
+	}
+	sort.Strings(files)
+	return files
+}
+
 func (m *MediaEngine) downloadSubtitlesBestEffort(
 	parentCtx context.Context,
 	t *MediaTask,
 	s Settings,
 	finalPath, ytdlp, ffDir, ckFile, effProxy string,
 	rt JSRuntimeInfo,
-) ([]string, bool) {
-	subCtx, cancel := context.WithTimeout(parentCtx, 45*time.Second)
+) subtitleDownloadResult {
+	subCtx, cancel := context.WithTimeout(parentCtx, 75*time.Second)
 	defer cancel()
 
-	subLangs := "zh-Hans,zh-Hant,zh.*,en"
-	if s.SubLangs == "zh" {
-		subLangs = "zh-Hans,zh-Hant,zh.*"
-	} else if s.SubLangs == "all" {
-		subLangs = "all"
-	}
-
+	manualLangs, autoLangs := buildSubtitleLangSelectors(s.SubLangs, t.origLang)
 	stem := strings.TrimSuffix(finalPath, filepath.Ext(finalPath))
 	subOut := stem + ".%(ext)s"
-
-	args := []string{
-		"--skip-download",
-		"--ignore-errors",
-		"--no-abort-on-error",
-		"--no-warnings",
-		"--sleep-subtitles", "2",
-		"--write-subs",
-		"--write-auto-subs",
-		"--sub-langs", subLangs,
-		"--convert-subs", "srt",
-		"-o", subOut,
-	}
-	if ffDir != "" {
-		args = append(args, "--ffmpeg-location", ffDir)
-	}
-	if effProxy != "" {
-		args = append(args, "--proxy", effProxy)
-	}
-	if ckFile != "" {
-		args = append(args, "--cookies", ckFile)
-	} else if s.CookieMode == "file" && s.CookieFile != "" {
-		args = append(args, "--cookies", s.CookieFile)
-	} else if s.CookieMode == "browser" && s.CookieBrowser != "" {
-		args = append(args, "--cookies-from-browser", s.CookieBrowser)
-	}
-	if rt.Flag != "" {
-		args = append(args, "--no-js-runtimes", "--js-runtimes", rt.Flag)
-	}
-	for k, v := range t.extraHeaders {
-		if k != "" && v != "" && !strings.EqualFold(k, "cookie") {
-			args = append(args, "--add-header", k+":"+v)
-		}
-	}
-	args = append(args, t.URL)
-
-	cmd := exec.CommandContext(subCtx, ytdlp, args...)
-	cmd.Env = buildToolEnv(ffDir, effProxy)
-	var outBuf, errBuf bytes.Buffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-	_ = cmd.Run()
-
-	var saved []string
 	dir := filepath.Dir(finalPath)
 	basePrefix := filepath.Base(stem) + "."
-	if entries, err := os.ReadDir(dir); err == nil {
-		for _, ent := range entries {
-			if ent.IsDir() {
-				continue
-			}
-			name := ent.Name()
-			if !strings.HasPrefix(name, basePrefix) {
-				continue
-			}
-			ext := strings.ToLower(filepath.Ext(name))
-			if ext == ".srt" || ext == ".vtt" || ext == ".ass" || ext == ".lrc" {
-				saved = append(saved, filepath.Join(dir, name))
+
+	buildCommonArgs := func() []string {
+		args := []string{
+			"--skip-download",
+			"--ignore-errors",
+			"--no-abort-on-error",
+			"--convert-subs", "srt",
+			"-o", subOut,
+		}
+		if ffDir != "" {
+			args = append(args, "--ffmpeg-location", ffDir)
+		}
+		if effProxy != "" {
+			args = append(args, "--proxy", effProxy)
+		}
+		if ckFile != "" {
+			args = append(args, "--cookies", ckFile)
+		} else if s.CookieMode == "file" && s.CookieFile != "" {
+			args = append(args, "--cookies", s.CookieFile)
+		} else if s.CookieMode == "browser" && s.CookieBrowser != "" {
+			args = append(args, "--cookies-from-browser", s.CookieBrowser)
+		}
+		if rt.Flag != "" {
+			args = append(args, "--no-js-runtimes", "--js-runtimes", rt.Flag)
+		}
+		for k, v := range t.extraHeaders {
+			if k != "" && v != "" && !strings.EqualFold(k, "cookie") {
+				args = append(args, "--add-header", k+":"+v)
 			}
 		}
+		return args
 	}
-	combined := strings.ToLower(outBuf.String() + "\n" + errBuf.String())
-	rateLimited := strings.Contains(combined, "429") || strings.Contains(combined, "too many requests")
-	return saved, rateLimited
+
+	runYtdlpPass := func(passFlags ...string) string {
+		args := append(buildCommonArgs(), passFlags...)
+		args = append(args, t.URL)
+		cmd := exec.CommandContext(subCtx, ytdlp, args...)
+		cmd.Env = buildToolEnv(ffDir, effProxy)
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		_ = cmd.Run()
+		return strings.ToLower(outBuf.String() + "\n" + errBuf.String())
+	}
+
+	var res subtitleDownloadResult
+	var logAll strings.Builder
+
+	// Pass 1: uploader/manual subtitles ONLY (avoids YouTube auto-translation 429 flood).
+	log1 := runYtdlpPass("--write-subs", "--no-write-auto-subs", "--sub-langs", manualLangs)
+	logAll.WriteString(log1)
+	rawFiles := scanSubtitleFiles(dir, basePrefix)
+
+	// Pass 1.5: Bilibili native WBI player/v2 fallback (captures ai-zh/ai-en & uploader CC directly).
+	if len(rawFiles) == 0 && (t.Platform == "B站" || t.Platform == "B站番剧") && m.bili != nil && subCtx.Err() == nil {
+		extraCookies := LoadAllCookies(m.secrets, m.dataDir, t.extraCookies)
+		if s.CookieMode == "file" && s.CookieFile != "" {
+			if raw, rerr := os.ReadFile(s.CookieFile); rerr == nil {
+				extraCookies = append(extraCookies, ParseNetscapeCookies(string(raw))...)
+			}
+		}
+		saved, needsLogin, _ := m.bili.SaveSubtitlesSRT(subCtx, t.URL, t.biliCID, finalPath, s.SubLangs, effProxy, extraCookies...)
+		if len(saved) > 0 {
+			rawFiles = scanSubtitleFiles(dir, basePrefix)
+		} else if needsLogin {
+			res.NeedsLogin = true
+		}
+	}
+
+	if strings.Contains(log1, "subtitles are only available when logged in") {
+		res.NeedsLogin = true
+	}
+
+	// Pass 2: tightly scoped auto-captions fallback when Pass 1 + Bilibili native yielded nothing.
+	if len(rawFiles) == 0 && !res.NeedsLogin && subCtx.Err() == nil {
+		log2 := runYtdlpPass("--no-write-subs", "--write-auto-subs", "--sleep-subtitles", "1", "--sub-langs", autoLangs)
+		logAll.WriteString("\n")
+		logAll.WriteString(log2)
+		rawFiles = scanSubtitleFiles(dir, basePrefix)
+	}
+
+	combined := logAll.String()
+	res.RateLimited = strings.Contains(combined, "429") || strings.Contains(combined, "too many requests")
+
+	// If the video was clipped to a section, align every subtitle file to the
+	// actual output timeline and discard any file that cannot be safely aligned.
+	if len(t.Section) == 2 && t.Section[1] > t.Section[0] && len(rawFiles) > 0 {
+		clipStart, clipEnd := ResolveClipWindow(subCtx, finalPath, t.Section[0], t.Section[1], t.precise)
+		for _, fp := range rawFiles {
+			kept, clipErr := ClipSubtitleFileInPlace(fp, clipStart, clipEnd)
+			if clipErr != nil {
+				res.Failed = append(res.Failed, fmt.Sprintf("%s: %v", filepath.Base(fp), clipErr))
+				continue
+			}
+			if kept == 0 {
+				res.EmptyInClip++
+				continue
+			}
+			res.Saved = append(res.Saved, fp)
+		}
+		return res
+	}
+
+	res.Saved = rawFiles
+	return res
 }
 
 type ytdlpProgress struct {

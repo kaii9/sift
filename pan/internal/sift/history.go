@@ -14,33 +14,36 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const historySchema = 10
+const historySchema = 11
 
 type HistoryRow struct {
-	ID          int64   `json:"id"`
-	Title       string  `json:"title"`
-	OrigTitle   string  `json:"orig_title,omitempty"`
-	Platform    string  `json:"platform"`
-	Uploader    string  `json:"uploader"`
-	URL         string  `json:"url"`
-	Quality     string  `json:"quality,omitempty"`
-	Info        string  `json:"info,omitempty"`
-	Filepath    string  `json:"filepath,omitempty"`
-	PackageDir  string  `json:"packageDir,omitempty"`
-	Size        int64   `json:"size"`
-	TS          float64 `json:"ts"`
-	SectionID   *int64  `json:"section_id,omitempty"`
-	Kind        string  `json:"kind"`
-	Count       int     `json:"count"`
-	Thumb       string  `json:"thumb,omitempty"`
-	ContentType string  `json:"contentType"`
-	Category    string  `json:"category,omitempty"`
-	SourceKey   string  `json:"sourceKey,omitempty"`
-	SourceLabel string  `json:"sourceLabel,omitempty"`
-	ThumbKey    string  `json:"thumbKey,omitempty"`
-	ThumbData   string  `json:"thumbData,omitempty"`
-	Exists      bool    `json:"exists"`
-	PKey        string  `json:"pkey,omitempty"`
+	ID              int64           `json:"id"`
+	Title           string          `json:"title"`
+	OrigTitle       string          `json:"orig_title,omitempty"`
+	Platform        string          `json:"platform"`
+	Uploader        string          `json:"uploader"`
+	URL             string          `json:"url"`
+	Quality         string          `json:"quality,omitempty"`
+	Info            string          `json:"info,omitempty"`
+	Filepath        string          `json:"filepath,omitempty"`
+	PackageDir      string          `json:"packageDir,omitempty"`
+	Size            int64           `json:"size"`
+	TS              float64         `json:"ts"`
+	SectionID       *int64          `json:"section_id,omitempty"`
+	Kind            string          `json:"kind"`
+	Count           int             `json:"count"`
+	Thumb           string          `json:"thumb,omitempty"`
+	ContentType     string          `json:"contentType"`
+	Category        string          `json:"category,omitempty"`
+	SourceKey       string          `json:"sourceKey,omitempty"`
+	SourceLabel     string          `json:"sourceLabel,omitempty"`
+	ThumbKey        string          `json:"thumbKey,omitempty"`
+	ThumbData       string          `json:"thumbData,omitempty"`
+	Exists          bool            `json:"exists"`
+	PKey            string          `json:"pkey,omitempty"`
+	ContentHash     string          `json:"contentHash,omitempty"`
+	Duplicates      []DuplicatePeer `json:"duplicates,omitempty"`
+	SubtitleMatches []SubtitleMatch `json:"subtitleMatches,omitempty"`
 }
 
 type SourceFacet struct {
@@ -51,9 +54,10 @@ type SourceFacet struct {
 }
 
 type HistoryFacets struct {
-	Total      int            `json:"total"`
-	ByCategory map[string]int `json:"byCategory"`
-	Sources    []SourceFacet  `json:"sources"`
+	Total         int            `json:"total"`
+	ByCategory    map[string]int `json:"byCategory"`
+	ByContentType map[string]int `json:"byContentType,omitempty"`
+	Sources       []SourceFacet  `json:"sources"`
 }
 
 type HistorySection struct {
@@ -155,6 +159,26 @@ func (h *History) init() error {
 			thumb TEXT DEFAULT '', content_type TEXT DEFAULT ''
 		)`,
 		`CREATE UNIQUE INDEX IF NOT EXISTS idx_parse_key ON parses(pkey)`,
+		`CREATE TABLE IF NOT EXISTS subtitle_files (
+			history_id INTEGER NOT NULL,
+			file_path TEXT NOT NULL,
+			lang TEXT NOT NULL DEFAULT '',
+			size INTEGER NOT NULL DEFAULT 0,
+			mtime_ns INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY (history_id, file_path)
+		)`,
+		`CREATE TABLE IF NOT EXISTS subtitle_cues (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			history_id INTEGER NOT NULL,
+			file_path TEXT NOT NULL,
+			lang TEXT NOT NULL DEFAULT '',
+			start_ms INTEGER NOT NULL,
+			end_ms INTEGER NOT NULL,
+			text TEXT NOT NULL,
+			text_lower TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_subtitle_cues_history ON subtitle_cues(history_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_subtitle_cues_file ON subtitle_cues(history_id, file_path)`,
 	}
 	for _, s := range stmts {
 		if _, err := h.db.Exec(s); err != nil {
@@ -172,12 +196,16 @@ func (h *History) init() error {
 	if err := h.ensureColumn("downloads", "owned_files", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := h.ensureColumn("downloads", "content_sha256", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	h.ensureColumn("sections", "kind", "TEXT DEFAULT 'video'")
 	h.ensureColumn("sections", "hidden", "INTEGER DEFAULT 0")
 	h.ensureColumn("parses", "thumb", "TEXT DEFAULT ''")
 	h.ensureColumn("parses", "content_type", "TEXT DEFAULT ''")
 
 	_, _ = h.db.Exec("CREATE INDEX IF NOT EXISTS idx_downloads_section ON downloads(section_id)")
+	_, _ = h.db.Exec("CREATE INDEX IF NOT EXISTS idx_downloads_sha256 ON downloads(content_sha256)")
 	_, _ = h.db.Exec("CREATE INDEX IF NOT EXISTS idx_parses_section ON parses(section_id)")
 
 	// Seed builtin sections if missing
@@ -255,9 +283,9 @@ func (h *History) AddRecordWithPackage(vkey, title, platform, uploader, url, qua
 	if kind == "" {
 		kind = "video"
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	contentHash := ComputeFileSHA256(filepathStr)
 
+	h.mu.Lock()
 	var sec sql.NullInt64
 	var custom sql.NullString
 	err := h.db.QueryRow("SELECT section_id, custom_title FROM downloads WHERE vkey=? ORDER BY ts DESC LIMIT 1", vkey).Scan(&sec, &custom)
@@ -276,30 +304,49 @@ func (h *History) AddRecordWithPackage(vkey, title, platform, uploader, url, qua
 
 	files, err := json.Marshal(ownedFiles)
 	if err != nil {
+		h.mu.Unlock()
 		return 0, err
 	}
 	tx, err := h.db.Begin()
 	if err != nil {
+		h.mu.Unlock()
 		return 0, err
 	}
 	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM subtitle_cues WHERE history_id IN (SELECT id FROM downloads WHERE vkey=? AND quality=? AND filepath=?)`, vkey, quality, filepathStr); err != nil {
+		h.mu.Unlock()
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM subtitle_files WHERE history_id IN (SELECT id FROM downloads WHERE vkey=? AND quality=? AND filepath=?)`, vkey, quality, filepathStr); err != nil {
+		h.mu.Unlock()
+		return 0, err
+	}
 	if _, err := tx.Exec("DELETE FROM downloads WHERE vkey=? AND quality=? AND filepath=?", vkey, quality, filepathStr); err != nil {
+		h.mu.Unlock()
 		return 0, err
 	}
 	res, err := tx.Exec(
-		`INSERT INTO downloads (vkey, title, platform, uploader, url, quality, filepath, package_dir, size, ts, section_id, custom_title, kind, count, thumb, content_type, owned_files)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		`INSERT INTO downloads (vkey, title, platform, uploader, url, quality, filepath, package_dir, size, ts, section_id, custom_title, kind, count, thumb, content_type, owned_files, content_sha256)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		vkey, title, platform, uploader, url, quality, filepathStr, packageDir, size, float64(time.Now().UnixNano())/1e9,
-		secArg, customArg, kind, count, thumb, contentType, string(files),
+		secArg, customArg, kind, count, thumb, contentType, string(files), contentHash,
 	)
 	if err != nil {
+		h.mu.Unlock()
 		return 0, err
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
+		h.mu.Unlock()
 		return 0, err
 	}
-	return id, tx.Commit()
+	err = tx.Commit()
+	h.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	h.syncSubtitlesForRecord(id, filepathStr, packageDir, ownedFiles)
+	return id, nil
 }
 
 func (h *History) AddParse(kind, pkey, title, platform, uploader, url, info string, count int, size int64, thumb, contentType string) (int64, error) {
@@ -370,15 +417,25 @@ func (h *History) Recent(search string, limit int, section *int64, kind string) 
 }
 
 func (h *History) RecentFiltered(search string, limit int, section *int64, kind, source string) []HistoryRow {
+	return h.RecentFilteredWithContentType(search, limit, section, kind, source, "")
+}
+
+func (h *History) RecentFilteredWithContentType(search string, limit int, section *int64, kind, source, contentType string) []HistoryRow {
 	if limit <= 0 {
 		limit = 500
 	}
+	searchTrim := strings.TrimSpace(search)
+	if searchTrim != "" {
+		h.SyncSubtitles()
+	}
 	kindNorm := strings.ToLower(strings.TrimSpace(kind))
 	sourceNorm := strings.ToLower(strings.TrimSpace(source))
-	needsPostFilter := kindNorm == "cloud" || kindNorm == "bttg" || kindNorm == "video" || (sourceNorm != "" && sourceNorm != "all")
+	ctNorm := strings.ToLower(strings.TrimSpace(contentType))
+	needsPostFilter := kindNorm == "cloud" || kindNorm == "bttg" || kindNorm == "video" ||
+		(sourceNorm != "" && sourceNorm != "all") || (ctNorm != "" && ctNorm != "all")
 
 	h.mu.Lock()
-	raw, err := h.downloadRows(search, section, kindNorm, limit, needsPostFilter)
+	raw, err := h.downloadRows(searchTrim, section, kindNorm, limit, needsPostFilter)
 	h.mu.Unlock()
 	if err != nil {
 		return []HistoryRow{}
@@ -395,6 +452,9 @@ func (h *History) RecentFiltered(search string, limit int, section *int64, kind,
 		if !matchesHistoryRow(cat, sKey, kindNorm, sourceNorm) {
 			continue
 		}
+		if ctNorm != "" && ctNorm != "all" && !strings.EqualFold(raw[i].ContentType, ctNorm) {
+			continue
+		}
 		if raw[i].Filepath != "" {
 			_, serr := os.Stat(raw[i].Filepath)
 			raw[i].Exists = serr == nil
@@ -409,13 +469,18 @@ func (h *History) RecentFiltered(search string, limit int, section *int64, kind,
 			break
 		}
 	}
+	h.populateDuplicates(out)
+	if searchTrim != "" {
+		h.attachSubtitleMatches(out, searchTrim)
+	}
 	return out
 }
 
 func (h *History) downloadRows(search string, section *int64, kindNorm string, limit int, needsPostFilter bool) ([]HistoryRow, error) {
 	q := `SELECT id, COALESCE(NULLIF(custom_title, ''), title, ''), COALESCE(platform,''), COALESCE(uploader,''),
 	      COALESCE(url,''), COALESCE(quality,''), COALESCE(filepath,''), COALESCE(package_dir,''), COALESCE(size,0), COALESCE(ts,0),
-	      section_id, COALESCE(title,''), COALESCE(kind,'video'), COALESCE(count,0), COALESCE(thumb,''), COALESCE(content_type,'')
+	      section_id, COALESCE(title,''), COALESCE(kind,'video'), COALESCE(count,0), COALESCE(thumb,''), COALESCE(content_type,''),
+	      COALESCE(content_sha256,'')
 	      FROM downloads`
 	var where []string
 	var args []any
@@ -425,8 +490,9 @@ func (h *History) downloadRows(search string, section *int64, kindNorm string, l
 	}
 	if search != "" {
 		like := likeArg(search)
-		where = append(where, `(title LIKE ? ESCAPE '\' OR custom_title LIKE ? ESCAPE '\' OR uploader LIKE ? ESCAPE '\' OR platform LIKE ? ESCAPE '\')`)
-		args = append(args, like, like, like, like)
+		likeLower := likeArg(strings.ToLower(search))
+		where = append(where, `(title LIKE ? ESCAPE '\' OR custom_title LIKE ? ESCAPE '\' OR uploader LIKE ? ESCAPE '\' OR platform LIKE ? ESCAPE '\' OR EXISTS (SELECT 1 FROM subtitle_cues sc WHERE sc.history_id=downloads.id AND sc.text_lower LIKE ? ESCAPE '\'))`)
+		args = append(args, like, like, like, like, likeLower)
 	}
 	if section != nil {
 		if *section == 0 {
@@ -455,7 +521,7 @@ func (h *History) downloadRows(search string, section *int64, kindNorm string, l
 		var r HistoryRow
 		var sec sql.NullInt64
 		if err := rows.Scan(&r.ID, &r.Title, &r.Platform, &r.Uploader, &r.URL, &r.Quality, &r.Filepath, &r.PackageDir,
-			&r.Size, &r.TS, &sec, &r.OrigTitle, &r.Kind, &r.Count, &r.Thumb, &r.ContentType); err != nil {
+			&r.Size, &r.TS, &sec, &r.OrigTitle, &r.Kind, &r.Count, &r.Thumb, &r.ContentType, &r.ContentHash); err != nil {
 			return nil, err
 		} else {
 			if sec.Valid {
@@ -566,27 +632,24 @@ func (h *History) parseRows(search string, section *int64, kindNorm string, limi
 }
 
 func (h *History) Facets(isParse bool) HistoryFacets {
-	table := "downloads"
-	q := `SELECT COALESCE(platform,''), COALESCE(url,''), COALESCE(kind,'video'), COALESCE(content_type,'') FROM downloads`
+	q := `SELECT COALESCE(platform,''), COALESCE(url,''), COALESCE(kind,'video'), COALESCE(content_type,''), COALESCE(filepath,''), COALESCE(title,'') FROM downloads`
 	if isParse {
-		table = "parses"
-		q = `SELECT COALESCE(platform,''), COALESCE(url,''), COALESCE(kind,'video'), COALESCE(content_type,'') FROM parses`
+		q = `SELECT COALESCE(platform,''), COALESCE(url,''), COALESCE(kind,'video'), COALESCE(content_type,''), '', COALESCE(title,'') FROM parses`
 	}
-	_ = table
 
 	h.mu.Lock()
 	rows, err := h.db.Query(q)
 	if err != nil {
 		h.mu.Unlock()
-		return HistoryFacets{ByCategory: map[string]int{}, Sources: []SourceFacet{}}
+		return HistoryFacets{ByCategory: map[string]int{}, ByContentType: map[string]int{}, Sources: []SourceFacet{}}
 	}
 	type lite struct {
-		platform, url, kind, ctype string
+		platform, url, kind, ctype, filepath, title string
 	}
 	var items []lite
 	for rows.Next() {
 		var it lite
-		if rows.Scan(&it.platform, &it.url, &it.kind, &it.ctype) == nil {
+		if rows.Scan(&it.platform, &it.url, &it.kind, &it.ctype, &it.filepath, &it.title) == nil {
 			items = append(items, it)
 		}
 	}
@@ -594,13 +657,15 @@ func (h *History) Facets(isParse bool) HistoryFacets {
 	h.mu.Unlock()
 
 	byCat := map[string]int{"all": 0, "video": 0, "cloud": 0, "bttg": 0}
+	byCT := map[string]int{}
 	srcMap := map[string]*SourceFacet{}
 	for _, it := range items {
-		r := HistoryRow{Platform: it.platform, URL: it.url, Kind: it.kind, ContentType: it.ctype}
+		r := HistoryRow{Platform: it.platform, URL: it.url, Kind: it.kind, ContentType: it.ctype, Filepath: it.filepath, Title: it.title}
 		r.ContentType = InferContentType(r)
 		cat, sKey, sLabel := ClassifyRecord(r)
 		byCat["all"]++
 		byCat[cat]++
+		byCT[r.ContentType]++
 		mk := cat + ":" + sKey
 		if f, ok := srcMap[mk]; ok {
 			f.Count++
@@ -618,7 +683,7 @@ func (h *History) Facets(isParse bool) HistoryFacets {
 		}
 		return sources[i].Label < sources[j].Label
 	})
-	return HistoryFacets{Total: byCat["all"], ByCategory: byCat, Sources: sources}
+	return HistoryFacets{Total: byCat["all"], ByCategory: byCat, ByContentType: byCT, Sources: sources}
 }
 
 func (h *History) GetByID(id int64, isParse bool) (*HistoryRow, bool) {
@@ -655,6 +720,8 @@ func (h *History) DeleteByFilepath(fp string) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	_, _ = h.db.Exec("DELETE FROM subtitle_cues WHERE history_id IN (SELECT id FROM downloads WHERE filepath=?)", fp)
+	_, _ = h.db.Exec("DELETE FROM subtitle_files WHERE history_id IN (SELECT id FROM downloads WHERE filepath=?)", fp)
 	_, _ = h.db.Exec("DELETE FROM downloads WHERE filepath=?", fp)
 }
 
@@ -710,6 +777,8 @@ func (h *History) Delete(id int64, isParse bool) error {
 		_, err := h.db.Exec("DELETE FROM parses WHERE id=?", id)
 		return err
 	}
+	_, _ = h.db.Exec("DELETE FROM subtitle_cues WHERE history_id=?", id)
+	_, _ = h.db.Exec("DELETE FROM subtitle_files WHERE history_id=?", id)
 	_, err := h.db.Exec("DELETE FROM downloads WHERE id=?", id)
 	return err
 }
@@ -799,11 +868,22 @@ func (h *History) Move(ids []int64, sectionID *int64, isParse bool) {
 }
 
 func InferContentType(r HistoryRow) string {
-	switch strings.ToLower(strings.TrimSpace(r.ContentType)) {
-	case "video", "gallery", "audio", "pan", "torrent", "telegram", "collection":
-		return strings.ToLower(strings.TrimSpace(r.ContentType))
-	}
 	plat := strings.ToLower(r.Platform)
+	rawCT := strings.ToLower(strings.TrimSpace(r.ContentType))
+	isDirect := containsAny(plat, "直链", "direct")
+
+	// Direct HTTP media links (including legacy DB rows saved with content_type='pan')
+	// keep their source as "直链" while resolving their actual media content type.
+	if isDirect && (rawCT == "" || rawCT == "pan") {
+		if mediaCT := InferMediaContentTypeFromPath(r.Filepath, r.URL, r.Title); mediaCT != "" {
+			return mediaCT
+		}
+	}
+
+	switch rawCT {
+	case "video", "gallery", "audio", "pan", "torrent", "telegram", "collection":
+		return rawCT
+	}
 	u := strings.ToLower(r.URL)
 	kind := strings.ToLower(r.Kind)
 	qual := strings.ToLower(r.Quality + " " + r.Info)
@@ -856,8 +936,16 @@ func ClassifyRecord(r HistoryRow) (category, sourceKey, sourceLabel string) {
 		return "bttg", "bt_torrent", "BT 种子"
 	}
 
-	// 2. 网盘（含直链）
-	if ct == "pan" || strings.ToLower(r.Kind) == "pan" || containsAny(pl, "百度", "baidu", "夸克", "quark", "123", "mega", "直链", "direct") {
+	// 2. 直链：按实际内容类型归类（直链视频/音频/图片归入 video，其余文件归入 cloud），来源始终保留「直链」
+	if containsAny(pl, "直链", "direct") {
+		if ct == "video" || ct == "audio" || ct == "gallery" {
+			return "video", "direct", "直链"
+		}
+		return "cloud", "direct", "直链"
+	}
+
+	// 3. 网盘
+	if ct == "pan" || strings.ToLower(r.Kind) == "pan" || containsAny(pl, "百度", "baidu", "夸克", "quark", "123", "mega") {
 		switch {
 		case containsAny(pl, "百度", "baidu"):
 			return "cloud", "baidu", "百度网盘"
@@ -867,8 +955,6 @@ func ClassifyRecord(r HistoryRow) (category, sourceKey, sourceLabel string) {
 			return "cloud", "pan123", "123云盘"
 		case containsAny(pl, "mega"):
 			return "cloud", "mega", "Mega"
-		case containsAny(pl, "直链", "direct"):
-			return "cloud", "direct", "直链"
 		default:
 			lbl := firstNonEmpty(plat, "其他网盘")
 			return "cloud", "cloud:" + strings.ToLower(lbl), lbl

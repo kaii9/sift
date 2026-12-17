@@ -48,6 +48,8 @@ Write-Host "=== 2/3 编译 React/TS 前端与 Tauri 2 Windows 宿主 ==="
 Push-Location desktop
 npm ci
 if ($LASTEXITCODE -ne 0) { throw "前端依赖安装失败" }
+npm run build
+if ($LASTEXITCODE -ne 0) { throw "前端生产构建失败" }
 $tauriArgs = @("tauri", "build", "--bundles", "nsis", "--config", "src-tauri/tauri.nsis.conf.json")
 if ($PackageSmoke) { $tauriArgs += @("--features", "package-smoke") }
 npx @tauriArgs
@@ -63,4 +65,5 @@ Copy-Item "pan\bin\sift-engine.exe" "$outDir\sift-engine.exe"
 Copy-Item -Recurse "pan\bin\yt-dlp" "$outDir\yt-dlp"
 Copy-Item "pan\bin\ffmpeg\ffmpeg.exe", "pan\bin\ffmpeg\ffprobe.exe" "$outDir\ffmpeg\"
 Copy-Item "pan\bin\qjs.exe" "$outDir\qjs.exe"
+Copy-Item -Recurse "desktop\dist" "$outDir\web"
 Write-Host "Windows 构建完成（纯 Go 1.25 单引擎 · 内置 yt-dlp + FFmpeg + QuickJS · 完全脱离本机环境）：$outDir"

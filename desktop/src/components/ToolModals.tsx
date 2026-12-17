@@ -50,7 +50,7 @@ export const ClipModal: React.FC<ClipModalProps> = ({ target, onClose, onConfirm
       onClose={onClose}
       title={tr('截取视频片段', 'Clip Segment')}
       subtitle={target?.video.title}
-      widthClass="w-[min(92vw,440px)]"
+      widthClass="w-[min(92vw,476px)]"
       footer={
         <>
           <span className="text-[0.71875rem]" style={{ color: 'var(--text-muted)' }}>
@@ -96,20 +96,29 @@ export const ClipModal: React.FC<ClipModalProps> = ({ target, onClose, onConfirm
           </div>
         </div>
 
-        <label className="flex cursor-pointer items-center justify-between rounded-xl px-3 py-2.5" style={{ background: 'var(--bg-subtle)' }}>
-          <div>
-            <p className="text-[0.78125rem] font-medium" style={{ color: 'var(--text-primary)' }}>
+        <label className="flex cursor-pointer items-start justify-between gap-3 rounded-xl px-3.5 py-3" style={{ background: 'var(--bg-subtle)' }}>
+          <div className="space-y-1">
+            <p className="text-[0.8125rem] font-medium" style={{ color: 'var(--text-primary)' }}>
               {tr('帧级精确剪裁', 'Frame-accurate Cut')}
             </p>
-            <p className="text-[0.71875rem]" style={{ color: 'var(--text-muted)' }}>
-              {tr('在切点附近重编码以消除关键帧偏移（速度略慢）', 'Re-encodes near cut points to avoid keyframe drift (slightly slower)')}
+            <p className="text-[0.71875rem] leading-relaxed" style={{ color: 'var(--text-secondary)' }}>
+              {tr(
+                '优点：切点精准到帧，通常导出体积更小；缺点：需要重新编码，长视频处理较慢，且会对 4K / 高码率原画质有一定压缩。',
+                'Pros: frame-accurate cuts and usually smaller files. Cons: re-encodes the clip—slower on long videos and compresses 4K/high-bitrate sources.',
+              )}
+            </p>
+            <p className="text-[0.6875rem] leading-relaxed" style={{ color: 'var(--text-muted)' }}>
+              {tr(
+                '取消勾选为无损直切：极速且保留原画质，但起点可能对齐到最近的关键帧。',
+                'Unchecked = lossless stream copy (instant, original quality; start may snap to nearest keyframe).',
+              )}
             </p>
           </div>
           <input
             type="checkbox"
             checked={precise}
             onChange={(e) => setPrecise(e.target.checked)}
-            className="h-4 w-4 accent-[var(--accent)]"
+            className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--accent)]"
           />
         </label>
 
@@ -230,7 +239,7 @@ export const CommentModal: React.FC<CommentModalProps> = ({
               onChange={(e) => setSort(e.target.value as 'hot' | 'time')}
               disabled={running}
               className="h-9 w-full rounded-xl px-2.5 text-[0.8125rem] outline-none"
-              style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
+              style={{ color: 'var(--text-primary)' }}
             >
               <option value="hot">{tr('按热度排序', 'Top / Hot')}</option>
               <option value="time">{tr('按最新时间', 'Newest')}</option>

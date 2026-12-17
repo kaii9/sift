@@ -8,6 +8,8 @@ import (
 	"strings"
 )
 
+func HideCmd(c *exec.Cmd) *exec.Cmd { return c }
+
 func OpenPath(p string) error {
 	if p == "" {
 		return nil

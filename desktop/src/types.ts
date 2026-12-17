@@ -42,6 +42,76 @@ export interface AppSettings {
   theme: ThemeMode;
   language: LanguageMode;
   preset: string;
+  remote_enabled?: boolean;
+  remote_bind?: 'tailscale' | 'lan' | 'cloudflare' | 'localhost' | string;
+  remote_port?: number;
+  remote_trust_tailscale?: boolean;
+}
+
+export interface RemoteStatus {
+  running: boolean;
+  enabled: boolean;
+  bind: string;
+  port: number;
+  trustTailscale?: boolean;
+  listenAddr: string;
+  urls: string[];
+  pairUrls: string[];
+  qrDataUrl?: string;
+  token?: string;
+  tailscaleIp?: string;
+  lanIps: string[];
+  tailscaleMissing: boolean;
+  tunnelUrl?: string;
+  tunnelState?: 'starting' | 'running' | 'missing' | 'error' | string;
+  tunnelError?: string;
+  cloudflaredFound?: boolean;
+  cloudflaredPath?: string;
+  webDirReady: boolean;
+  webDir?: string;
+  error?: string;
+}
+
+export interface BotAdapterStatus {
+  enabled: boolean;
+  connected: boolean;
+  state: 'off' | 'connecting' | 'connected' | 'error' | string;
+  botName?: string;
+  botUsername?: string;
+  lastSeenUserId?: string;
+  lastError?: string;
+  hasSecret: boolean;
+  secretPreview?: string;
+  allowedUsers: string;
+  autoDownload: boolean;
+  sendFile: boolean;
+  appId?: string;
+  domain?: 'feishu' | 'lark' | string;
+}
+
+export interface BotStatus {
+  qualityPreset: 'best' | '1080p' | '720p' | 'audio' | string;
+  telegram: BotAdapterStatus;
+  feishu: BotAdapterStatus;
+}
+
+export interface RemoteFileItem {
+  name: string;
+  rel: string;
+  size: number;
+  mime: string;
+  url: string;
+  downloadUrl: string;
+  kind: 'video' | 'audio' | 'image' | 'markdown' | 'other';
+  isPrimary: boolean;
+}
+
+export interface RemoteFileMeta {
+  id: number;
+  title: string;
+  platform: string;
+  contentType: string;
+  files: RemoteFileItem[];
 }
 
 export interface QualityOption {
@@ -51,9 +121,12 @@ export interface QualityOption {
   format: string;
   kind: 'video' | 'audio' | 'gallery' | string;
   res: number;
+  resolutionKnown?: boolean;
   size: number;
   sizeText: string;
   convert: string;
+  audioCodec?: string;
+  audioLanguage?: string;
 }
 
 export interface ParsedCollectionBrief {
@@ -164,6 +237,9 @@ export interface MediaTask {
   section: [number, number] | null;
   extras: string[];
   burnedPath: string;
+  clientRequestId?: string;
+  subtitleStatus?: string;
+  warnings?: string[];
 }
 
 export interface PanTask {
@@ -199,6 +275,26 @@ export interface GDriveJob {
   link: string;
 }
 
+export interface DuplicatePeer {
+  id: number;
+  title: string;
+  platform: string;
+  sourceKey?: string;
+  sourceLabel?: string;
+  quality?: string;
+  filepath?: string;
+}
+
+export interface SubtitleMatch {
+  text: string;
+  startSec: number;
+  startMs: number;
+  endMs: number;
+  timecode: string;
+  lang?: string;
+  filepath?: string;
+}
+
 export interface HistoryRow {
   id: number;
   title: string;
@@ -223,6 +319,9 @@ export interface HistoryRow {
   category?: 'video' | 'cloud' | 'bttg' | string;
   sourceKey?: string;
   sourceLabel?: string;
+  contentHash?: string;
+  duplicates?: DuplicatePeer[];
+  subtitleMatches?: SubtitleMatch[];
 }
 
 export interface SourceFacet {
@@ -235,6 +334,7 @@ export interface SourceFacet {
 export interface HistoryFacets {
   total: number;
   byCategory: Record<string, number>;
+  byContentType?: Record<string, number>;
   sources: SourceFacet[];
 }
 

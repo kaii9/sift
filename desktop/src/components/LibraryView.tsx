@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  Captions,
   Check,
+  Copy,
   ExternalLink,
   FileX2,
   FolderArchive,
@@ -17,6 +19,7 @@ import type { ContentType, HistoryFacets, HistoryRow } from '../types';
 import { LIST_ITEM_VARIANTS, SPRING_SNAPPY } from '../lib/motion';
 import { formatBytes, formatRelativeTime } from '../lib/format';
 import { useI18n } from '../lib/i18n';
+import { CopyLinkButton } from './CopyLinkButton';
 import { ContentTypeBadge, MediaThumb } from './MediaThumb';
 import { TitleTooltip } from './TitleTooltip';
 
@@ -36,9 +39,11 @@ interface LibraryViewProps {
   fileManagerName: string;
   onOpenPath: (path: string) => void;
   onRevealPath: (path: string) => void;
+  onCopyLink: (url: string) => void;
   onReParse: (url: string) => void;
   onRename: (id: number, title: string, isParse: boolean) => void;
   onDelete: (row: HistoryRow, isParse: boolean, deleteFile: boolean) => void;
+  onBatchDelete: (rows: HistoryRow[], isParse: boolean, deleteFile: boolean) => void;
   onClearAll: (isParse: boolean) => void;
   onRefresh: () => void;
 }
@@ -66,6 +71,7 @@ const PRESET_SOURCES: Record<'video' | 'cloud' | 'bttg', Array<{ key: string; la
     { key: 'vimeo', label: 'Vimeo' },
     { key: 'twitch', label: 'Twitch' },
     { key: 'facebook', label: 'Facebook' },
+    { key: 'direct', label: '直链' },
     { key: 'web', label: '网页/其他' },
   ],
   cloud: [
@@ -97,18 +103,94 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   fileManagerName,
   onOpenPath,
   onRevealPath,
+  onCopyLink,
   onReParse,
   onRename,
   onDelete,
+  onBatchDelete,
   onClearAll,
   onRefresh,
 }) => {
   const { lang, tr, tPlatform, tFileManager } = useI18n();
   const fmName = tFileManager(fileManagerName);
   const searchRef = useRef<HTMLInputElement>(null);
+  const selectAllRef = useRef<HTMLInputElement>(null);
+  const lastClickedIdxRef = useRef<number | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [draftTitle, setDraftTitle] = useState('');
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
   const isParse = filter === 'parses';
+
+  // Reset multi-selection whenever switching category, source filter, or search query
+  useEffect(() => {
+    setSelectedIds(new Set());
+    lastClickedIdxRef.current = null;
+  }, [filter, sourceFilter, search]);
+
+  // Prune any selected IDs that were deleted or filtered out
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const present = new Set(rows.map((r) => r.id));
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (present.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [rows]);
+
+  const selectedRows = useMemo(
+    () => rows.filter((r) => selectedIds.has(r.id)),
+    [rows, selectedIds],
+  );
+  const selectedCount = selectedRows.length;
+  const allSelected = rows.length > 0 && selectedCount === rows.length;
+  const someSelected = selectedCount > 0 && !allSelected;
+  const selectedHasFile = useMemo(
+    () => !isParse && selectedRows.some((r) => Boolean(r.filepath) && r.exists !== false),
+    [isParse, selectedRows],
+  );
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someSelected;
+    }
+  }, [someSelected]);
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(rows.map((r) => r.id)));
+    }
+    lastClickedIdxRef.current = null;
+  };
+
+  const toggleRowSelect = (idx: number, rowId: number, shiftKey: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && lastClickedIdxRef.current !== null && lastClickedIdxRef.current !== idx) {
+        const start = Math.min(lastClickedIdxRef.current, idx);
+        const end = Math.max(lastClickedIdxRef.current, idx);
+        const shouldSelect = !prev.has(rowId);
+        for (let i = start; i <= end; i++) {
+          const item = rows[i];
+          if (!item) continue;
+          if (shouldSelect) next.add(item.id);
+          else next.delete(item.id);
+        }
+      } else if (next.has(rowId)) {
+        next.delete(rowId);
+      } else {
+        next.add(rowId);
+      }
+      return next;
+    });
+    lastClickedIdxRef.current = idx;
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -128,7 +210,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
   // Build sub-source pills for the active category (merging preset sources + any dynamic platforms in SQLite)
   const subSources = useMemo(() => {
-    if (filter === 'all') return [];
+    if (filter === 'all') {
+      const grouped = new Map<string, { key: string; label: string; count: number }>();
+      for (const s of facets?.sources || []) {
+        const cur = grouped.get(s.key);
+        if (cur) cur.count += s.count;
+        else grouped.set(s.key, { key: s.key, label: tPlatform(s.label), count: s.count });
+      }
+      const dynamic = Array.from(grouped.values()).sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+      if (dynamic.length === 0) return [];
+      return [{ key: 'all', label: tr('全部来源', 'All Sources'), count: facets?.total || 0 }, ...dynamic];
+    }
     if (filter === 'parses') {
       const dynamic = (parseFacets?.sources || []).map((s) => ({
         key: s.key,
@@ -223,20 +315,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
 
           <div className="flex items-center gap-2">
             <div
-              className="flex h-8 w-[240px] items-center gap-2 rounded-xl px-2.5"
+              className="sift-search-pill flex h-8 w-[260px] items-center gap-2 rounded-full px-3"
               style={{
                 background: 'var(--bg-surface)',
                 border: '1px solid var(--border-subtle)',
               }}
             >
-              <Search className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
+              <Search aria-hidden="true" className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--text-muted)' }} />
               <input
                 ref={searchRef}
-                type="text"
+                type="search"
+                aria-label={tr('搜索资料库标题、作者、来源或字幕原句', 'Search library titles, creators, sources, or subtitles')}
                 value={search}
                 onChange={(e) => onSearchChange(e.target.value)}
-                placeholder={tr('搜索标题、作者、来源… ⌘K', 'Search title, creator, site… ⌘K')}
-                className="min-w-0 flex-1 bg-transparent text-[0.75rem] outline-none placeholder:text-[var(--text-muted)]"
+                placeholder={tr('搜索标题、来源、字幕… ⌘K', 'Search title, source, subs… ⌘K')}
+                className="min-w-0 flex-1 bg-transparent text-[0.75rem] outline-none placeholder:text-[var(--text-muted)] [&::-webkit-search-cancel-button]:hidden"
                 style={{ color: 'var(--text-primary)' }}
               />
               {search && (
@@ -247,7 +340,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                   className="opacity-60 hover:opacity-100"
                   style={{ color: 'var(--text-muted)' }}
                 >
-                  <X className="h-3 w-3" />
+                  <X className="h-3 w-3" aria-hidden="true" />
                 </button>
               )}
             </div>
@@ -283,7 +376,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         {subSources.length > 0 && (
           <div
             role="group"
-            aria-label="按来源细分筛选"
+            aria-label={tr('按来源细分筛选', 'Filter by source')}
             className="flex flex-wrap items-center gap-1.5 pt-0.5"
           >
             {subSources.map((src) => {
@@ -317,6 +410,64 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             })}
           </div>
         )}
+
+        {/* Multi-Select & Batch Action Bar */}
+        {rows.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <label
+              className="inline-flex cursor-pointer select-none items-center gap-2 rounded-lg px-2 py-1 text-[0.75rem] font-medium transition-colors hover:bg-[var(--bg-subtle-hover)]"
+              style={{ color: 'var(--text-secondary)' }}
+            >
+              <input
+                ref={selectAllRef}
+                type="checkbox"
+                checked={allSelected}
+                onChange={toggleSelectAll}
+                aria-label={allSelected ? tr('取消全选当前列表', 'Deselect all visible items') : tr('全选当前列表', 'Select all visible items')}
+                className="h-3.5 w-3.5 cursor-pointer rounded accent-[var(--accent)]"
+              />
+              <span>{allSelected ? tr('取消全选', 'Deselect All') : tr('全选', 'Select All')}</span>
+              <span className="text-[0.6875rem] tabular-nums" style={{ color: selectedCount > 0 ? 'var(--accent)' : 'var(--text-muted)' }}>
+                {selectedCount > 0
+                  ? tr(`已选 ${selectedCount} / ${rows.length}`, `${selectedCount} / ${rows.length} selected`)
+                  : tr(`共 ${rows.length} 项`, `${rows.length} items`)}
+              </span>
+            </label>
+
+            {selectedCount > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="rounded-lg px-2 py-1 text-[0.75rem] transition-colors hover:bg-[var(--bg-subtle-hover)]"
+                  style={{ color: 'var(--text-muted)' }}
+                >
+                  {tr('取消选择', 'Clear')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onBatchDelete(selectedRows, isParse, false)}
+                  className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[0.75rem] font-medium transition-colors hover:bg-[var(--bg-subtle-hover)]"
+                  style={{ color: 'var(--text-secondary)', border: '1px solid var(--border-subtle)', background: 'var(--bg-surface)' }}
+                >
+                  <FileX2 aria-hidden="true" className="h-3.5 w-3.5" />
+                  <span>{tr(`删除记录 (${selectedCount})`, `Remove (${selectedCount})`)}</span>
+                </button>
+                {selectedHasFile && (
+                  <button
+                    type="button"
+                    onClick={() => onBatchDelete(selectedRows, false, true)}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg px-2.5 text-[0.75rem] font-medium transition-opacity hover:opacity-90"
+                    style={{ color: 'var(--danger)', background: 'var(--danger-soft)' }}
+                  >
+                    <Trash2 aria-hidden="true" className="h-3.5 w-3.5" />
+                    <span>{tr(`删除文件 (${selectedCount})`, `Delete Files (${selectedCount})`)}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Records List */}
@@ -345,6 +496,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             <AnimatePresence mode="popLayout">
               {rows.map((row, idx) => {
                 const editing = editingId === row.id;
+                const isSelected = selectedIds.has(row.id);
                 const ctype: ContentType = (row.contentType ||
                   row.content_type ||
                   (row.kind === 'pan' ? 'pan' : 'video')) as ContentType;
@@ -360,8 +512,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     initial="hidden"
                     animate="visible"
                     exit="exit"
-                    className="sift-glass group flex flex-wrap items-center justify-between gap-3.5 rounded-2xl p-3 pr-3.5 transition-colors hover:border-[var(--border-strong)] sm:flex-nowrap"
+                    className="sift-glass group flex flex-wrap items-center justify-between gap-3 rounded-2xl p-3 pr-3.5 transition-colors hover:border-[var(--border-strong)] sm:flex-nowrap"
+                    style={
+                      isSelected
+                        ? { borderColor: 'var(--accent)', boxShadow: '0 0 0 1px var(--accent-soft)' }
+                        : undefined
+                    }
                   >
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => toggleRowSelect(idx, row.id, Boolean((e.nativeEvent as MouseEvent).shiftKey))}
+                      aria-label={tr(`选择 ${row.title}`, `Select ${row.title}`)}
+                      className="h-4 w-4 shrink-0 cursor-pointer rounded accent-[var(--accent)]"
+                    />
                     <MediaThumb
                       contentType={ctype}
                       platform={row.sourceLabel || row.platform}
@@ -436,6 +601,26 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                                 {row.quality || row.info}
                               </span>
                             )}
+                            {!isParse && row.duplicates && row.duplicates.length > 0 && (
+                              <span
+                                title={row.duplicates
+                                  .map(
+                                    (d) =>
+                                      `${tPlatform(d.sourceLabel || d.platform)} · ${d.title}${d.filepath ? ` (${d.filepath})` : ''}`,
+                                  )
+                                  .join('\n')}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[0.6875rem] font-medium"
+                                style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+                              >
+                                <Copy aria-hidden="true" className="h-3 w-3" />
+                                <span>
+                                  {tr(
+                                    `相同文件 · ${row.duplicates.map((d) => tPlatform(d.sourceLabel || d.platform)).slice(0, 2).join('/')}`,
+                                    `Same file · ${row.duplicates.map((d) => tPlatform(d.sourceLabel || d.platform)).slice(0, 2).join('/')}`,
+                                  )}
+                                </span>
+                              </span>
+                            )}
                           </div>
                         </div>
                       )}
@@ -462,6 +647,42 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           </span>
                         )}
                       </div>
+
+                      {!isParse && row.subtitleMatches && row.subtitleMatches.length > 0 && (
+                        <div className="mt-1.5 space-y-1">
+                          {row.subtitleMatches.slice(0, 3).map((m, mi) => (
+                            <div
+                              key={`${row.id}-sub-${m.startMs}-${mi}`}
+                              className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[0.71875rem]"
+                              style={{ background: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}
+                            >
+                              <Captions aria-hidden="true" className="h-3 w-3 shrink-0" style={{ color: 'var(--accent)' }} />
+                              <span
+                                className="shrink-0 rounded px-1 py-0.5 font-mono text-[0.65625rem] font-semibold tabular-nums"
+                                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                              >
+                                {m.timecode}
+                              </span>
+                              {m.lang && (
+                                <span
+                                  className="shrink-0 rounded px-1 py-0.5 text-[0.625rem]"
+                                  style={{ background: 'var(--bg-subtle-hover)', color: 'var(--text-muted)' }}
+                                >
+                                  {m.lang}
+                                </span>
+                              )}
+                              <span className="min-w-0 flex-1 truncate" title={m.text}>
+                                {m.text}
+                              </span>
+                            </div>
+                          ))}
+                          {row.subtitleMatches.length > 3 && (
+                            <p className="pl-1 text-[0.6875rem]" style={{ color: 'var(--text-muted)' }}>
+                              {tr(`另有 ${row.subtitleMatches.length - 3} 处字幕命中`, `+${row.subtitleMatches.length - 3} more subtitle matches`)}
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
@@ -489,6 +710,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           </button>
                         </>
                       )}
+                      {isParse && <CopyLinkButton url={row.url} onCopyLink={onCopyLink} />}
                       {row.url && (
                         <button
                           type="button"

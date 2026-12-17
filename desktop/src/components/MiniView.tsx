@@ -4,25 +4,27 @@ import {
   ArrowRight,
   Check,
   ClipboardPaste,
+  CornerDownLeft,
   Download,
   FileText,
   FolderOpen,
   Loader2,
-  Maximize2,
   Pause,
   Pin,
-  PinOff,
   Play,
   RefreshCw,
   Trash2,
   X,
 } from 'lucide-react';
-import type { AppSettings, MediaTask, PanTask, ParsedVideo } from '../types';
+import type { ContentType, MediaTask, PanTask, ParsedVideo } from '../types';
 import { SPRING_SMOOTH } from '../lib/motion';
-import { countTextLinks, formatBytes, formatSpeed, providerLabel } from '../lib/format';
+import { classifyPreviewLinks, formatBytes, formatDuration, formatSpeed, inferDirectContentType, providerLabel, shortLinkName } from '../lib/format';
 import { useI18n } from '../lib/i18n';
 import { readClipboard } from '../lib/ipc';
 import type { FailedParse, PendingParse } from './CaptureView';
+import { MediaThumb } from './MediaThumb';
+import { formatLabel, ResultActions, ResultCheckbox, type ResultSelection } from './ResultSelection';
+import { WindowControls } from './Header';
 import { TitleTooltip } from './TitleTooltip';
 
 interface MiniViewProps {
@@ -42,9 +44,8 @@ interface MiniViewProps {
   mediaTasks: MediaTask[];
   panTasks: PanTask[];
   totalSpeed: number;
-  settings: AppSettings;
   onDownloadVideo: (video: ParsedVideo, optionIndex: number) => Promise<void>;
-  onDownloadAllVideos: (pairs: Array<{ video: ParsedVideo; optionIndex: number }>) => Promise<void>;
+  selection: ResultSelection;
   onRemoveVideo: (videoId: string) => void;
   onDismissError: (errId: string) => void;
   onMediaAction: (action: 'pause' | 'resume' | 'cancel' | 'remove', taskId: string, deleteFile?: boolean) => void;
@@ -70,9 +71,8 @@ export const MiniView: React.FC<MiniViewProps> = ({
   mediaTasks,
   panTasks,
   totalSpeed,
-  settings,
   onDownloadVideo,
-  onDownloadAllVideos,
+  selection,
   onRemoveVideo,
   onDismissError,
   onMediaAction,
@@ -82,23 +82,10 @@ export const MiniView: React.FC<MiniViewProps> = ({
 }) => {
   const { lang, tr, tPlatform, tStage } = useI18n();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const [selectedOpts, setSelectedOpts] = useState<Record<string, number>>({});
   const [busyIds, setBusyIds] = useState<Record<string, boolean>>({});
-  const [downloadingAll, setDownloadingAll] = useState(false);
 
-  const detectedCount = useMemo(() => countTextLinks(input), [input]);
-
-  const pickOption = (video: ParsedVideo): number => {
-    if (selectedOpts[video.videoId] !== undefined) return selectedOpts[video.videoId];
-    if (settings.preset === 'audio') {
-      const idx = video.options.findIndex((o) => o.kind === 'audio');
-      if (idx >= 0) return idx;
-    } else if (settings.preset === '1080') {
-      const idx = video.options.findIndex((o) => o.res > 0 && o.res <= 1080);
-      if (idx >= 0) return idx;
-    }
-    return 0;
-  };
+  const linkPreview = useMemo(() => classifyPreviewLinks(input), [input]);
+  const detectedCount = linkPreview.total;
 
   const handlePasteAndParse = async () => {
     const clip = (await readClipboard()).trim();
@@ -110,7 +97,7 @@ export const MiniView: React.FC<MiniViewProps> = ({
   };
 
   const handleDownloadOne = async (video: ParsedVideo) => {
-    const idx = pickOption(video);
+    const idx = selection.option(video);
     setBusyIds((m) => ({ ...m, [video.videoId]: true }));
     try {
       await onDownloadVideo(video, idx);
@@ -119,42 +106,26 @@ export const MiniView: React.FC<MiniViewProps> = ({
     }
   };
 
-  const handleBatchDownload = async () => {
-    const pairs = videos
-      .filter((v) => v.options.length > 0)
-      .map((v) => ({ video: v, optionIndex: pickOption(v) }));
-    if (pairs.length === 0) return;
-    setDownloadingAll(true);
-    try {
-      await onDownloadAllVideos(pairs);
-    } finally {
-      setDownloadingAll(false);
-    }
-  };
-
   const activeMedia = mediaTasks.slice(0, 8);
   const activePan = panTasks.slice(0, 6);
 
   return (
-    <div className="relative z-10 flex h-full flex-col overflow-hidden select-none">
-      {/* Compact Draggable Top Bar */}
+    <div className="mini-view relative z-10 flex h-full flex-col overflow-hidden select-none">
+      <div aria-hidden="true" className="qc-sky" />
       <header
-        data-tauri-drag-region
-        className="flex h-[46px] shrink-0 items-center justify-between gap-2 border-b pr-3"
-        style={{
-          paddingLeft: isMac ? '74px' : '12px',
-          borderColor: 'var(--border-subtle)',
-          background: 'var(--bg-surface-solid)',
-        }}
+        data-tauri-drag-region="deep"
+        className="sift-header relative flex h-[48px] shrink-0 items-center justify-between gap-2 pr-3"
+        style={{ paddingLeft: isMac ? '78px' : '16px' }}
       >
         <div data-tauri-drag-region className="pointer-events-none flex min-w-0 items-center gap-2">
           <img
             src="/sift-icon.png"
             alt="Sift"
             className="h-[22px] w-[22px] shrink-0 rounded-[6px]"
+            style={{ boxShadow: 'var(--qc-icon-ring)' }}
             draggable={false}
           />
-          <span className="text-[0.9375rem] font-bold tracking-[-0.02em]" style={{ color: 'var(--text-primary)' }}>
+          <span className="text-[1rem] font-bold tracking-[-0.03em]" style={{ color: 'var(--text-primary)' }}>
             Sift
           </span>
           {totalSpeed > 0 && (
@@ -167,42 +138,18 @@ export const MiniView: React.FC<MiniViewProps> = ({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            onClick={onToggleAlwaysOnTop}
-            aria-pressed={alwaysOnTop}
-            title={
-              alwaysOnTop
-                ? tr('取消窗口置顶', 'Unpin window')
-                : tr('窗口置顶（保持在最顶层）', 'Pin window on top')
-            }
-            aria-label={alwaysOnTop ? tr('取消窗口置顶', 'Unpin window') : tr('窗口置顶', 'Pin window on top')}
-            className="flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-subtle-hover)]"
-            style={{
-              background: alwaysOnTop ? 'var(--accent-soft)' : 'transparent',
-              color: alwaysOnTop ? 'var(--accent)' : 'var(--text-secondary)',
-            }}
-          >
-            {alwaysOnTop ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
-          </button>
-
-          <button
-            type="button"
-            onClick={onExitMiniMode}
-            title={tr('还原完整窗口', 'Expand to full window')}
-            aria-label={tr('还原完整窗口', 'Expand to full window')}
-            className="flex h-7 items-center gap-1 rounded-lg px-2 text-[0.71875rem] font-medium transition-colors hover:bg-[var(--bg-subtle-hover)]"
-            style={{ color: 'var(--text-primary)', background: 'var(--bg-subtle)' }}
-          >
-            <Maximize2 className="h-3 w-3" />
-            <span>{tr('展开', 'Full')}</span>
-          </button>
+        <div className="header-tools flex shrink-0 items-center gap-1">
+          <WindowControls
+            mini
+            alwaysOnTop={alwaysOnTop}
+            onToggleAlwaysOnTop={onToggleAlwaysOnTop}
+            onSwitchMode={onExitMiniMode}
+          />
         </div>
       </header>
 
-      {/* Core Compact Composer */}
-      <div className="shrink-0 p-3 pb-2">
+      <div className="mini-capture relative shrink-0">
+        <h1 className="qc-title" lang={lang}>{tr('今天想保存什么？', 'What would you like to save?')}</h1>
         <form
           onSubmit={(e) => {
             e.preventDefault();
@@ -221,10 +168,11 @@ export const MiniView: React.FC<MiniViewProps> = ({
                   if (input.trim()) onSubmit();
                 }
               }}
-              placeholder={tr('粘贴单条或多条链接，或拖入 .txt 文本…', 'Paste one or multiple links, or drop a .txt file…')}
+              aria-label={tr('输入链接', 'Enter links')}
+              placeholder={tr('粘贴一条或多条链接，或拖入文本文件…', 'Paste links or drop a text file here…')}
               rows={2}
               className="sift-scroll min-w-0 flex-1 resize-none border-0 bg-transparent px-1 py-0.5 text-[0.8125rem] leading-snug outline-none focus:outline-none focus-visible:outline-none"
-              style={{ color: 'var(--text-primary)', minHeight: '46px', maxHeight: '96px' }}
+              style={{ color: 'var(--text-primary)' }}
             />
             {input && (
               <button
@@ -242,14 +190,13 @@ export const MiniView: React.FC<MiniViewProps> = ({
             )}
           </div>
 
-          <div className="mt-2 flex items-center justify-between gap-1.5">
+          <div className="mini-actions mt-2 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1">
               <button
                 type="button"
                 onClick={() => void handlePasteAndParse()}
                 title={tr('直接读取剪贴板并解析', 'Paste from clipboard and parse')}
-                className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[0.71875rem] font-medium transition-colors hover:bg-[var(--bg-subtle-hover)]"
-                style={{ background: 'var(--bg-subtle)', color: 'var(--text-primary)' }}
+                className="qc-option"
               >
                 <ClipboardPaste className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
                 <span>{tr('粘贴解析', 'Paste')}</span>
@@ -259,8 +206,7 @@ export const MiniView: React.FC<MiniViewProps> = ({
                 type="button"
                 onClick={onImportTextFile}
                 title={tr('从 .txt / .md 文本文件批量提取链接', 'Import links from .txt / .md file')}
-                className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[0.71875rem] font-medium transition-colors hover:bg-[var(--bg-subtle-hover)]"
-                style={{ background: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}
+                className="qc-option"
               >
                 <FileText className="h-3.5 w-3.5" />
                 <span>{tr('导入', 'Import')}</span>
@@ -279,20 +225,33 @@ export const MiniView: React.FC<MiniViewProps> = ({
             <button
               type="submit"
               disabled={!input.trim()}
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-3 text-[0.75rem] font-semibold transition-opacity disabled:opacity-45"
-              style={{ background: 'var(--accent)', color: 'var(--on-accent)' }}
+              className="qc-primary"
             >
               <span>{tr('解析', 'Parse')}</span>
               {parsing ? <Loader2 className="h-3 w-3 animate-spin" /> : <ArrowRight className="h-3 w-3" />}
             </button>
           </div>
+
+          {linkPreview.directUrls.length > 0 && (
+            <p
+              role="status"
+              aria-live="polite"
+              title={linkPreview.directUrls.join('\n')}
+              className="mt-1.5 truncate rounded-lg px-2 py-1 text-[0.6875rem]"
+              style={{ background: 'var(--bg-subtle)', color: 'var(--text-secondary)' }}
+            >
+              {tr(
+                `含 ${linkPreview.directUrls.length} 条直链将直接入队：${linkPreview.directUrls.slice(0, 2).map(shortLinkName).join('、')}`,
+                `${linkPreview.directUrls.length} direct link(s) will queue immediately: ${linkPreview.directUrls.slice(0, 2).map(shortLinkName).join(', ')}`,
+              )}
+            </p>
+          )}
         </form>
       </div>
 
       {/* Scrollable Core Status, Parsed Items & Live Transfers */}
-      <div className="sift-scroll flex-1 space-y-2 px-3 pb-3">
-        {/* Pending items */}
-          {batchSummary}
+      <div className="mini-feed sift-scroll relative min-h-0 flex-1 space-y-2">
+        {batchSummary}
 
         {pending.length > 0 && (
           <div
@@ -330,105 +289,117 @@ export const MiniView: React.FC<MiniViewProps> = ({
         {/* Parsed Results */}
         {videos.length > 0 && (
           <div className="space-y-1.5">
-            <div className="flex items-center justify-between px-0.5 text-[0.71875rem]">
-              <span style={{ color: 'var(--text-secondary)' }}>
-                {tr(`解析结果 (${videos.length})`, `Parsed (${videos.length})`)}
-              </span>
-              <div className="flex items-center gap-2">
-                {videos.length >= 2 && (
-                  <button
-                    type="button"
-                    disabled={downloadingAll}
-                    onClick={() => void handleBatchDownload()}
-                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold"
-                    style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-                  >
-                    {downloadingAll ? <Loader2 className="h-3 w-3 animate-spin" /> : <Download className="h-3 w-3" />}
-                    <span>{tr('全部下载', 'Download All')}</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={onClearAll}
-                  style={{ color: 'var(--text-muted)' }}
-                  className="hover:opacity-80"
-                >
-                  {tr('清空', 'Clear')}
-                </button>
-              </div>
+            <div className="flex flex-wrap items-center justify-between gap-1 px-0.5 text-[0.71875rem]">
+              {videos.length >= 2 ? (
+                <ResultActions selection={selection} compact />
+              ) : (
+                <span style={{ color: 'var(--text-secondary)' }}>{tr('解析结果 (1)', 'Parsed (1)')}</span>
+              )}
+              <button type="button" onClick={onClearAll} style={{ color: 'var(--text-secondary)' }} className="hover:opacity-80">
+                {tr('清空', 'Clear')}
+              </button>
             </div>
 
             {videos.map((v) => {
-              const chosen = pickOption(v);
+              const chosen = selection.option(v);
               const linked = mediaTasks.find((t) => t.url === v.url || (v.webpageUrl && t.url === v.webpageUrl));
               const active = linked && (linked.status === 'running' || linked.status === 'merging' || linked.status === 'queued');
               const done = linked && (linked.status === 'done' || linked.status === 'exists');
+              const alreadyExists = (v.downloaded?.length || 0) > 0;
               const pct = linked ? Math.min(100, Math.round(linked.progress * 100)) : 0;
+              const vContentType: ContentType = (v.contentType || (v.isGallery ? 'gallery' : 'video')) as ContentType;
 
               return (
                 <div
                   key={v.videoId}
-                  className="sift-glass rounded-xl p-2.5"
+                  className="sift-glass rounded-2xl p-3"
                 >
-                  <div className="flex items-center gap-1.5">
-                    <span
-                      className="shrink-0 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium"
-                      style={{ background: 'var(--bg-subtle-hover)', color: 'var(--text-secondary)' }}
-                    >
-                      {tPlatform(v.platform)}
-                    </span>
-                    <TitleTooltip
-                      text={v.title}
-                      className="min-w-0 flex-1 truncate text-[0.78125rem] font-medium"
-                      style={{ color: 'var(--text-primary)' }}
+                  <div className="flex items-start gap-2">
+                    {videos.length >= 2 && (
+                      <div className="pt-2.5">
+                        <ResultCheckbox selection={selection} video={v} />
+                      </div>
+                    )}
+                    <MediaThumb
+                      contentType={vContentType}
+                      platform={v.platform}
+                      thumbUrl={v.thumbnail}
+                      thumbKey={v.thumbKey}
+                      thumbData={v.thumbData}
+                      pageUrl={v.webpageUrl || v.url}
+                      badgeText={v.isGallery && v.galleryCount > 0 ? tr(`${v.galleryCount}图`, `${v.galleryCount}`) : formatDuration(v.duration)}
+                      sizeClass="h-[44px] w-[76px]"
                     />
-                    <button
-                      type="button"
-                      onClick={() => onRemoveVideo(v.videoId)}
-                      aria-label={tr('移除', 'Remove')}
-                      className="shrink-0 rounded p-0.5 hover:bg-[var(--bg-subtle-hover)]"
-                      style={{ color: 'var(--text-muted)' }}
-                    >
-                      <Trash2 className="h-3 w-3" />
-                    </button>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-start gap-1">
+                        <TitleTooltip
+                          text={v.title}
+                          className="min-w-0 flex-1 truncate text-[0.78125rem] font-medium"
+                          style={{ color: 'var(--text-primary)' }}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => onRemoveVideo(v.videoId)}
+                          aria-label={tr('移除', 'Remove')}
+                          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md hover:bg-[var(--bg-subtle-hover)]"
+                          style={{ color: 'var(--text-muted)' }}
+                        >
+                          <Trash2 size={13} aria-hidden="true" />
+                        </button>
+                      </div>
+                      <div className="mt-1 flex flex-wrap items-center gap-1">
+                        <span
+                          className="shrink-0 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium"
+                          style={{ background: 'var(--bg-subtle-hover)', color: 'var(--text-secondary)' }}
+                        >
+                          {tPlatform(v.platform || '网页')}
+                        </span>
+                        {(done || alreadyExists) && (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium"
+                            style={{ background: 'var(--success-soft)', color: 'var(--success)' }}
+                          >
+                            <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                            <span>{done ? tr('已下载', 'Saved') : tr('本地已存在', 'Exists')}</span>
+                          </span>
+                        )}
+                      </div>
+                    </div>
                   </div>
 
                   <div className="mt-2 flex items-center gap-1.5">
-                    <select
-                      aria-label={tr('选择清晰度', 'Select quality')}
-                      value={chosen}
-                      onChange={(e) => setSelectedOpts((m) => ({ ...m, [v.videoId]: Number(e.target.value) }))}
-                      className="h-7 min-w-0 flex-1 truncate rounded-lg px-2 text-[0.71875rem] outline-none"
-                      style={{
-                        background: 'var(--bg-subtle)',
-                        color: 'var(--text-primary)',
-                        border: '1px solid var(--border-subtle)',
-                      }}
-                    >
-                      {v.options.map((o) => (
-                        <option key={o.index} value={o.index}>
-                          {o.label}
-                        </option>
-                      ))}
-                    </select>
+                    {v.options.length > 0 ? (
+                      <select
+                        aria-label={tr('选择清晰度', 'Select quality')}
+                        value={chosen}
+                        onChange={(e) => selection.choose(v.videoId, Number(e.target.value))}
+                        className="result-format h-8 min-w-0 flex-1 truncate rounded-lg px-2 text-[0.71875rem]"
+                      >
+                        {v.options.map((o) => (
+                          <option key={o.index} value={o.index}>
+                            {formatLabel(o, lang)}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="flex-1 text-xs" style={{ color: 'var(--text-muted)' }}>{tr('暂无可用格式', 'No available format')}</span>
+                    )}
                     <button
                       type="button"
-                      disabled={busyIds[v.videoId] || v.options.length === 0}
+                      disabled={busyIds[v.videoId] || selection.busy || v.options.length === 0}
                       onClick={() => void handleDownloadOne(v)}
-                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2.5 text-[0.71875rem] font-semibold tabular-nums"
+                      className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[10px] px-3 text-[0.71875rem] font-semibold tabular-nums"
                       style={{
-                        background: done ? 'var(--success)' : 'var(--accent)',
+                        background: 'var(--accent)',
                         color: 'var(--on-accent)',
                       }}
                     >
                       {busyIds[v.videoId] || active ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : done ? (
-                        <Check className="h-3 w-3" />
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                       ) : (
-                        <Download className="h-3 w-3" />
+                        <Download className="h-3 w-3" aria-hidden="true" />
                       )}
-                      <span>{active ? `${pct}%` : done ? tr('完成', 'Done') : tr('下载', 'Get')}</span>
+                      <span>{active ? `${pct}%` : tr('下载', 'Get')}</span>
                     </button>
                   </div>
                 </div>
@@ -450,15 +421,47 @@ export const MiniView: React.FC<MiniViewProps> = ({
               const failed = t.status === 'failed';
               const pct = done ? 100 : Math.min(100, Math.max(0, Math.round(t.progress * 100)));
               const indeterminate = (t.status === 'running' && pct === 0 && t.downloaded === 0) || t.status === 'merging';
+              const tContentType: ContentType =
+                t.kind === 'audio' ? 'audio' : t.kind === 'gallery' ? 'gallery' : 'video';
 
               return (
-                <div key={t.id} className="sift-glass rounded-xl p-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <TitleTooltip
-                      text={t.title}
-                      className="min-w-0 flex-1 truncate text-[0.78125rem] font-medium"
-                      style={{ color: 'var(--text-primary)' }}
+                <div key={t.id} className="sift-glass rounded-2xl p-2.5">
+                  <div className="flex items-center gap-2">
+                    <MediaThumb
+                      contentType={tContentType}
+                      platform={t.platform}
+                      thumbUrl={t.thumbnail}
+                      thumbKey={t.thumbKey}
+                      thumbData={t.thumbData}
+                      pageUrl={t.url}
+                      filepath={t.filepath}
+                      sizeClass="h-[38px] w-[66px]"
                     />
+                    <div className="min-w-0 flex-1">
+                      <TitleTooltip
+                        text={t.title}
+                        className="truncate text-[0.78125rem] font-medium"
+                        style={{ color: 'var(--text-primary)' }}
+                      />
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                        {t.platform && (
+                          <span
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[0.625rem] font-medium"
+                            style={{ background: 'var(--bg-subtle-hover)', color: 'var(--text-secondary)' }}
+                          >
+                            {tPlatform(t.platform)}
+                          </span>
+                        )}
+                        {t.quality && (
+                          <span
+                            className="truncate rounded px-1.5 py-0.5 text-[0.625rem]"
+                            style={{ background: 'var(--bg-subtle)', color: 'var(--text-muted)' }}
+                          >
+                            {t.quality}
+                          </span>
+                        )}
+                      </div>
+                    </div>
                     <div className="flex shrink-0 items-center gap-1">
                       {active && (
                         <button
@@ -468,7 +471,7 @@ export const MiniView: React.FC<MiniViewProps> = ({
                           className="rounded p-1 hover:bg-[var(--bg-subtle-hover)]"
                           style={{ color: 'var(--text-secondary)' }}
                         >
-                          <Pause className="h-3 w-3" />
+                          <Pause className="h-3 w-3" aria-hidden="true" />
                         </button>
                       )}
                       {(t.status === 'paused' || failed) && (
@@ -479,7 +482,7 @@ export const MiniView: React.FC<MiniViewProps> = ({
                           className="rounded p-1 hover:bg-[var(--bg-subtle-hover)]"
                           style={{ color: 'var(--accent)' }}
                         >
-                          {failed ? <RefreshCw className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                          {failed ? <RefreshCw className="h-3 w-3" aria-hidden="true" /> : <Play className="h-3 w-3" aria-hidden="true" />}
                         </button>
                       )}
                       {done && t.filepath && (
@@ -490,13 +493,13 @@ export const MiniView: React.FC<MiniViewProps> = ({
                           className="rounded p-1 hover:bg-[var(--bg-subtle-hover)]"
                           style={{ color: 'var(--accent)' }}
                         >
-                          <FolderOpen className="h-3 w-3" />
+                          <FolderOpen className="h-3 w-3" aria-hidden="true" />
                         </button>
                       )}
                     </div>
                   </div>
 
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[0.6875rem] tabular-nums">
+                  <div className="mt-1.5 flex items-center justify-between gap-2 text-[0.6875rem] tabular-nums">
                     <span
                       className="truncate"
                       style={{ color: failed ? 'var(--danger)' : done ? 'var(--success)' : 'var(--text-secondary)' }}
@@ -540,15 +543,39 @@ export const MiniView: React.FC<MiniViewProps> = ({
               const done = t.status === 'completed';
               const failed = t.status === 'failed';
               const pct = done ? 100 : t.size > 0 ? Math.min(100, Math.round((t.downloaded / t.size) * 100)) : 0;
+              const panContentType: ContentType =
+                t.provider === 'torrent'
+                  ? 'torrent'
+                  : t.provider === 'telegram'
+                    ? 'telegram'
+                    : t.provider === 'direct'
+                      ? inferDirectContentType(t.name || t.filePath || '')
+                      : 'pan';
 
               return (
-                <div key={`pan-${t.id}`} className="sift-glass rounded-xl p-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <TitleTooltip
-                      text={t.name}
-                      className="min-w-0 flex-1 truncate text-[0.78125rem] font-medium"
-                      style={{ color: 'var(--text-primary)' }}
+                <div key={`pan-${t.id}`} className="sift-glass rounded-2xl p-2.5">
+                  <div className="flex items-center gap-2">
+                    <MediaThumb
+                      contentType={panContentType}
+                      platform={providerLabel(t.provider, lang)}
+                      filepath={t.filePath}
+                      sizeClass="h-[38px] w-[66px]"
                     />
+                    <div className="min-w-0 flex-1">
+                      <TitleTooltip
+                        text={t.name}
+                        className="truncate text-[0.78125rem] font-medium"
+                        style={{ color: 'var(--text-primary)' }}
+                      />
+                      <div className="mt-0.5 flex items-center gap-1">
+                        <span
+                          className="shrink-0 rounded px-1.5 py-0.5 text-[0.625rem] font-medium"
+                          style={{ background: 'var(--bg-subtle-hover)', color: 'var(--text-secondary)' }}
+                        >
+                          {providerLabel(t.provider, lang)}
+                        </span>
+                      </div>
+                    </div>
                     <div className="flex shrink-0 items-center gap-1">
                       {active && (
                         <button
@@ -558,7 +585,7 @@ export const MiniView: React.FC<MiniViewProps> = ({
                           className="rounded p-1 hover:bg-[var(--bg-subtle-hover)]"
                           style={{ color: 'var(--text-secondary)' }}
                         >
-                          <Pause className="h-3 w-3" />
+                          <Pause className="h-3 w-3" aria-hidden="true" />
                         </button>
                       )}
                       {(t.status === 'paused' || failed) && (
@@ -569,7 +596,7 @@ export const MiniView: React.FC<MiniViewProps> = ({
                           className="rounded p-1 hover:bg-[var(--bg-subtle-hover)]"
                           style={{ color: 'var(--accent)' }}
                         >
-                          <Play className="h-3 w-3" />
+                          <Play className="h-3 w-3" aria-hidden="true" />
                         </button>
                       )}
                       {done && (t.filePath || t.saveDir) && (
@@ -580,14 +607,14 @@ export const MiniView: React.FC<MiniViewProps> = ({
                           className="rounded p-1 hover:bg-[var(--bg-subtle-hover)]"
                           style={{ color: 'var(--accent)' }}
                         >
-                          <FolderOpen className="h-3 w-3" />
+                          <FolderOpen className="h-3 w-3" aria-hidden="true" />
                         </button>
                       )}
                     </div>
                   </div>
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[0.6875rem] tabular-nums">
+                  <div className="mt-1.5 flex items-center justify-between gap-2 text-[0.6875rem] tabular-nums">
                     <span className="truncate" style={{ color: failed ? 'var(--danger)' : done ? 'var(--success)' : 'var(--text-secondary)' }}>
-                      {providerLabel(t.provider, lang)} · {failed ? t.error || tr('失败', 'Failed') : done ? tr('已完成', 'Done') : tStage(t.phase || '下载中')}
+                      {failed ? t.error || tr('失败', 'Failed') : done ? tr('已完成', 'Done') : tStage(t.phase || '下载中')}
                       {active && t.speed && t.speed > 0 ? ` · ${formatSpeed(t.speed)}` : ''}
                     </span>
                     <span className="shrink-0 font-semibold" style={{ color: failed ? 'var(--danger)' : done ? 'var(--success)' : 'var(--accent)' }}>
@@ -610,17 +637,16 @@ export const MiniView: React.FC<MiniViewProps> = ({
             })}
           </div>
         )}
-
-        {videos.length === 0 && activeMedia.length === 0 && activePan.length === 0 && pending.length === 0 && (
-          <div className="flex flex-col items-center justify-center py-8 text-center text-[0.75rem]" style={{ color: 'var(--text-muted)' }}>
-            <p>{tr('复制链接后点上方「粘贴解析」或直接拖入文本文件', 'Click "Paste" after copying links, or drop a text file here')}</p>
-            <p className="mt-1 opacity-80">
-              {alwaysOnTop
-                ? tr('窗口已置顶，切换浏览器也不会被遮挡', 'Window is pinned on top for effortless link capture')
-                : tr('点右上角图钉可置顶窗口，方便边逛边存', 'Click the pin icon to keep Sift floating above other apps')}
-            </p>
-          </div>
-        )}
+      </div>
+      <div className="mini-guide relative">
+        <div className="flex items-center justify-center gap-4">
+          <span><kbd><CornerDownLeft size={12} aria-hidden="true" /><span className="sr-only">Enter</span></kbd>{tr('解析', 'Parse')}</span>
+          <span><kbd>Shift <CornerDownLeft size={12} aria-hidden="true" /><span className="sr-only">Enter</span></kbd>{tr('换行', 'New line')}</span>
+        </div>
+        <p aria-live="polite">
+          <Pin size={13} aria-hidden="true" />
+          {alwaysOnTop ? tr('窗口已置顶', 'Window pinned') : tr('点右上角的图钉，保持窗口置顶', 'Use the pin to keep this window on top')}
+        </p>
       </div>
     </div>
   );
