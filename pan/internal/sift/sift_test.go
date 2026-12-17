@@ -146,28 +146,108 @@ func TestThumbCacheLocalPNG(t *testing.T) {
 }
 
 func TestParseOfficialRelease(t *testing.T) {
+	// 1. Multi-platform + multi-arch release (macOS arm64/x86_64, Windows x64/arm64, Linux x86_64/arm64 + headless)
 	payload := []byte(`{
 		"html_url": "https://github.com/myuser/sift/releases/tag/v2.8.0",
 		"published_at": "2026-12-10T00:00:00Z",
-		"body": "### 新功能\n- [macOS] 单一 Go 引擎\n- [Windows] 托盘优化",
+		"body": "### 新功能\n- 通用功能改进\n- [macOS] 单一 Go 引擎\n- [Windows] 托盘优化\n- [Linux] 支持 AppImage 与无头版",
 		"assets": [
-			{"name": "Sift-2.8.0-macos-arm64.dmg", "size": 48000000, "browser_download_url": "https://example.invalid/Sift.dmg", "digest": "sha256:abcd"},
-			{"name": "Sift-2.8.0-windows-setup.exe", "size": 44000000, "browser_download_url": "https://example.invalid/Sift.exe", "digest": "sha256:ef01"}
+			{"name": "Sift-2.8.0-macos-arm64.dmg", "size": 48000000, "browser_download_url": "https://example.invalid/Sift-arm64.dmg", "digest": "sha256:abcd"},
+			{"name": "Sift-2.8.0-macos-x86_64.dmg", "size": 49000000, "browser_download_url": "https://example.invalid/Sift-x86_64.dmg"},
+			{"name": "Sift-2.8.0-windows-x64.zip", "size": 43000000, "browser_download_url": "https://example.invalid/Sift-win-x64.zip"},
+			{"name": "Sift-2.8.0-windows-x64-setup.exe", "size": 44000000, "browser_download_url": "https://example.invalid/Sift-win-x64-setup.exe", "digest": "sha256:ef01"},
+			{"name": "Sift-2.8.0-windows-arm64.zip", "size": 42000000, "browser_download_url": "https://example.invalid/Sift-win-arm64.zip"},
+			{"name": "Sift-2.8.0-windows-arm64-setup.exe", "size": 43500000, "browser_download_url": "https://example.invalid/Sift-win-arm64-setup.exe"},
+			{"name": "Sift-2.8.0-linux-x86_64.deb", "size": 45000000, "browser_download_url": "https://example.invalid/Sift-linux-x86_64.deb"},
+			{"name": "Sift-2.8.0-linux-x86_64.AppImage", "size": 46000000, "browser_download_url": "https://example.invalid/Sift-linux-x86_64.AppImage"},
+			{"name": "Sift-2.8.0-linux-amd64-headless.tar.gz", "size": 40000000, "browser_download_url": "https://example.invalid/Sift-linux-amd64-headless.tar.gz"},
+			{"name": "Sift-2.8.0-linux-arm64.deb", "size": 45000000, "browser_download_url": "https://example.invalid/Sift-linux-arm64.deb"},
+			{"name": "Sift-2.8.0-linux-arm64.AppImage", "size": 46000000, "browser_download_url": "https://example.invalid/Sift-linux-arm64.AppImage"},
+			{"name": "Sift-2.8.0-linux-arm64-headless.tar.gz", "size": 40000000, "browser_download_url": "https://example.invalid/Sift-linux-arm64-headless.tar.gz"}
 		]
 	}`)
-	mac := ParseRelease(payload, "macos", "2.7.0", "arm64")
-	if mac == nil || mac.Version != "2.8.0" || mac.Name != "Sift-2.8.0-macos-arm64.dmg" {
-		t.Fatalf("bad mac release: %+v", mac)
+
+	macArm := ParseRelease(payload, "macos", "2.7.0", "arm64")
+	if macArm == nil || macArm.Version != "2.8.0" || macArm.Name != "Sift-2.8.0-macos-arm64.dmg" {
+		t.Fatalf("bad mac arm64 release: %+v", macArm)
 	}
-	if len(mac.Sections) != 1 || len(mac.Sections[0].Items) != 1 || mac.Sections[0].Items[0] != "单一 Go 引擎" {
-		t.Fatalf("bad mac sections: %+v", mac.Sections)
+	if len(macArm.Sections) != 1 || len(macArm.Sections[0].Items) != 2 ||
+		macArm.Sections[0].Items[0] != "通用功能改进" || macArm.Sections[0].Items[1] != "单一 Go 引擎" {
+		t.Fatalf("bad mac sections: %+v", macArm.Sections)
 	}
-	win := ParseRelease(payload, "windows", "2.7.0", "")
-	if win == nil || win.Name != "Sift-2.8.0-windows-setup.exe" {
-		t.Fatalf("bad win release: %+v", win)
+	macIntel := ParseRelease(payload, "macos", "2.7.0", "amd64")
+	if macIntel == nil || macIntel.Name != "Sift-2.8.0-macos-x86_64.dmg" {
+		t.Fatalf("bad mac x86_64 release: %+v", macIntel)
 	}
+
+	winX64 := ParseRelease(payload, "windows", "2.7.0", "amd64")
+	if winX64 == nil || winX64.Name != "Sift-2.8.0-windows-x64-setup.exe" {
+		t.Fatalf("bad win x64 release: %+v", winX64)
+	}
+	if len(winX64.Sections) != 1 || len(winX64.Sections[0].Items) != 2 || winX64.Sections[0].Items[1] != "托盘优化" {
+		t.Fatalf("bad win sections: %+v", winX64.Sections)
+	}
+	winArm := ParseRelease(payload, "windows", "2.7.0", "arm64")
+	if winArm == nil || winArm.Name != "Sift-2.8.0-windows-arm64-setup.exe" {
+		t.Fatalf("bad win arm64 release: %+v", winArm)
+	}
+
+	linuxX64 := ParseRelease(payload, "linux", "2.7.0", "amd64")
+	if linuxX64 == nil || linuxX64.Name != "Sift-2.8.0-linux-x86_64.AppImage" {
+		t.Fatalf("bad linux x86_64 release: %+v", linuxX64)
+	}
+	if len(linuxX64.Sections) != 1 || len(linuxX64.Sections[0].Items) != 2 || linuxX64.Sections[0].Items[1] != "支持 AppImage 与无头版" {
+		t.Fatalf("bad linux sections: %+v", linuxX64.Sections)
+	}
+	linuxArm := ParseRelease(payload, "linux", "2.7.0", "aarch64")
+	if linuxArm == nil || linuxArm.Name != "Sift-2.8.0-linux-arm64.AppImage" {
+		t.Fatalf("bad linux arm64 release: %+v", linuxArm)
+	}
+
+	// Same version returns nil
 	if ParseRelease(payload, "macos", "2.8.0", "arm64") != nil {
 		t.Fatal("expected nil for same version")
+	}
+
+	// 2. Backward compatibility with legacy un-arched Windows naming (Sift-2.8.0-windows-setup.exe)
+	legacyWinPayload := []byte(`{
+		"html_url": "https://github.com/myuser/sift/releases/tag/v2.8.0",
+		"published_at": "2026-12-10T00:00:00Z",
+		"body": "### 修复\n- 稳定性提升",
+		"assets": [
+			{"name": "Sift-2.8.0-windows.zip", "size": 43000000, "browser_download_url": "https://example.invalid/Sift.zip"},
+			{"name": "Sift-2.8.0-windows-setup.exe", "size": 44000000, "browser_download_url": "https://example.invalid/Sift.exe"}
+		]
+	}`)
+	legacyWin := ParseRelease(legacyWinPayload, "windows", "2.7.0", "amd64")
+	if legacyWin == nil || legacyWin.Name != "Sift-2.8.0-windows-setup.exe" {
+		t.Fatalf("legacy windows setup compatibility failed: %+v", legacyWin)
+	}
+
+	// 3. Cross-arch safety: Windows arm64 must NOT match x64-only asset; Linux arm64 must NOT match x86_64-only asset
+	x64OnlyPayload := []byte(`{
+		"html_url": "https://github.com/myuser/sift/releases/tag/v2.8.0",
+		"assets": [
+			{"name": "Sift-2.8.0-windows-x64-setup.exe", "size": 44000000, "browser_download_url": "https://example.invalid/x64.exe"},
+			{"name": "Sift-2.8.0-linux-x86_64.AppImage", "size": 46000000, "browser_download_url": "https://example.invalid/x64.AppImage"}
+		]
+	}`)
+	if got := ParseRelease(x64OnlyPayload, "windows", "2.7.0", "arm64"); got != nil {
+		t.Fatalf("windows arm64 must not match windows-x64 asset, got %+v", got)
+	}
+	if got := ParseRelease(x64OnlyPayload, "linux", "2.7.0", "arm64"); got != nil {
+		t.Fatalf("linux arm64 must not match linux-x86_64 asset, got %+v", got)
+	}
+
+	// 4. Linux fallback order: .deb when .AppImage absent, -headless.tar.gz when desktop absent
+	linuxDebOnly := []byte(`{
+		"assets": [
+			{"name": "Sift-2.8.0-linux-amd64-headless.tar.gz", "size": 40000000, "browser_download_url": "https://example.invalid/hl.tar.gz"},
+			{"name": "Sift-2.8.0-linux-x86_64.deb", "size": 45000000, "browser_download_url": "https://example.invalid/app.deb"}
+		]
+	}`)
+	if got := ParseRelease(linuxDebOnly, "linux", "2.7.0", "x86_64"); got == nil || got.Name != "Sift-2.8.0-linux-x86_64.deb" {
+		t.Fatalf("expected linux .deb fallback, got %+v", got)
 	}
 }
 

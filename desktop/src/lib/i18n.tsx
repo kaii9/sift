@@ -68,6 +68,7 @@ export function translateFileManager(raw: string, lang: LanguageMode): string {
   if (lang !== 'en') return raw || '访达';
   if (!raw || raw === '访达') return 'Finder';
   if (raw === '资源管理器') return 'Explorer';
+  if (raw === '文件管理器') return 'Files';
   return raw;
 }
 

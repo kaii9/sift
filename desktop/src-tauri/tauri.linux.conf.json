@@ -1,0 +1,20 @@
+{
+  "bundle": {
+    "targets": ["deb", "appimage"],
+    "resources": {
+      "../../pan/bin/sift-engine": "sift-engine",
+      "../../pan/bin/yt-dlp/": "yt-dlp/",
+      "../../pan/bin/ffmpeg/": "ffmpeg/",
+      "../../pan/bin/qjs": "qjs",
+      "../dist/": "web/"
+    },
+    "linux": {
+      "deb": {
+        "section": "net"
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  }
+}

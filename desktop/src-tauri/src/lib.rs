@@ -21,6 +21,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 struct AppState {
     hub: Arc<EngineHub>,
     close_to_tray: AtomicBool,
+    tray_available: AtomicBool,
     window_shown: AtomicBool,
     always_on_top: AtomicBool,
     saved_full_bounds: Mutex<Option<WindowBounds>>,
@@ -119,14 +120,14 @@ fn set_always_on_top(
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct WindowBounds {
     size: PhysicalSize<u32>,
-    position: PhysicalPosition<i32>,
+    position: Option<PhysicalPosition<i32>>,
 }
 
 impl WindowBounds {
     fn read(win: &tauri::WebviewWindow) -> tauri::Result<Self> {
         Ok(Self {
             size: win.inner_size()?,
-            position: win.outer_position()?,
+            position: win.outer_position().ok(),
         })
     }
 
@@ -134,15 +135,19 @@ impl WindowBounds {
         // Smoothstep eases both ends without overshooting the minimum size.
         let progress = t * t * (3.0 - 2.0 * t);
         let mix = |a: f64, b: f64| (a + (b - a) * progress).round();
+        let position = match (self.position, target.position) {
+            (Some(a), Some(b)) => Some(PhysicalPosition::new(
+                mix(a.x.into(), b.x.into()) as i32,
+                mix(a.y.into(), b.y.into()) as i32,
+            )),
+            (_, target_pos) => target_pos,
+        };
         Self {
             size: PhysicalSize::new(
                 mix(self.size.width.into(), target.size.width.into()) as u32,
                 mix(self.size.height.into(), target.size.height.into()) as u32,
             ),
-            position: PhysicalPosition::new(
-                mix(self.position.x.into(), target.position.x.into()) as i32,
-                mix(self.position.y.into(), target.position.y.into()) as i32,
-            ),
+            position,
         }
     }
 }
@@ -169,15 +174,19 @@ async fn resize_window(
             if frame.size != last.size {
                 win.set_size(frame.size)?;
             }
-            if frame.position != last.position {
-                win.set_position(frame.position)?;
+            if let Some(pos) = frame.position {
+                if frame.position != last.position {
+                    let _ = win.set_position(pos);
+                }
             }
             last = frame;
         }
     }
     win.set_size(target.size)?;
-    if start.position != target.position {
-        win.set_position(target.position)?;
+    if let Some(pos) = target.position {
+        if start.position != target.position {
+            let _ = win.set_position(pos);
+        }
     }
     Ok(())
 }
@@ -223,7 +232,9 @@ async fn set_mini_mode(
     if let Err(error) = result {
         let _ = win.set_min_size(Some(if enabled { full_min } else { mini_min }));
         let _ = win.set_size(original.size);
-        let _ = win.set_position(original.position);
+        if let Some(pos) = original.position {
+            let _ = win.set_position(pos);
+        }
         return Err(error.to_string());
     }
     *saved = enabled.then_some(original);
@@ -327,6 +338,7 @@ pub fn run() {
             app.manage(AppState {
                 hub,
                 close_to_tray: AtomicBool::new(true),
+                tray_available: AtomicBool::new(false),
                 window_shown: AtomicBool::new(false),
                 always_on_top: AtomicBool::new(false),
                 saved_full_bounds: Mutex::new(None),
@@ -342,8 +354,13 @@ pub fn run() {
                 })
                 .ok();
 
-            if let Err(e) = setup_tray(app) {
-                eprintln!("[Sift] Tray init warning: {e}");
+            match setup_tray(app) {
+                Ok(()) => {
+                    app.state::<AppState>().tray_available.store(true, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    eprintln!("[Sift] Tray init warning: {e}");
+                }
             }
 
             // Register default Ctrl+Alt+D (Ctrl+Option+D on macOS) global shortcut (best-effort)
@@ -356,7 +373,9 @@ pub fn run() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                if state.close_to_tray.load(Ordering::Relaxed) {
+                if state.close_to_tray.load(Ordering::Relaxed)
+                    && state.tray_available.load(Ordering::Relaxed)
+                {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {

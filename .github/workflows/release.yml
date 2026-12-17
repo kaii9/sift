@@ -1,0 +1,269 @@
+# 全平台发布流水线：推送 v* 标签或手动触发，并行构建 macOS / Windows / Linux 全部产物并发布 GitHub Release
+name: 发布 (Release)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发布标签（留空则使用源码中的 v<AppVersion>，例如 v2.7.0）'
+        required: false
+        default: ''
+      draft:
+        description: '先创建为 Draft（草稿）Release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 构建并深度签名 macOS DMG (${{ matrix.arch }})
+        run: ./scripts/build_mac.sh --arch ${{ matrix.arch }}
+      - name: 上传 macOS 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-${{ matrix.arch }}
+          path: dist/installer/Sift-*-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+          - os: windows-11-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 构建 Windows NSIS 安装包与便携压缩包 (${{ matrix.arch }})
+        shell: pwsh
+        run: ./scripts/build_win.ps1 -Arch ${{ matrix.arch }}
+      - name: 上传 Windows 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-${{ matrix.arch }}
+          path: |
+            dist/installer/Sift-*-windows-${{ matrix.arch }}-setup.exe
+            dist/installer/Sift-*-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Tauri 2 Linux 桌面端构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            unzip \
+            xz-utils
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 构建 Linux 桌面端 (.AppImage/.deb) 与无头服务端版 (.tar.gz)
+        run: ./scripts/build_linux.sh --mode all --arch ${{ matrix.arch }}
+      - name: 上传 Linux 产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: |
+            dist/installer/Sift-*-linux-*.AppImage
+            dist/installer/Sift-*-linux-*.deb
+            dist/installer/Sift-*-linux-*-headless.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: 汇总校验和并发布 GitHub Release
+    needs: [build-macos, build-windows, build-linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 下载全部平台产物
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: 校验产物完整性并生成 SHA256SUMS.txt
+        id: meta
+        run: |
+          set -euo pipefail
+          VER="$(grep -E 'AppVersion\s*=' pan/internal/sift/settings.go | sed -E 's/.*"([^"]+)".*/\1/')"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="v${VER}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          expected=(
+            "Sift-${VER}-macos-arm64.dmg"
+            "Sift-${VER}-macos-x86_64.dmg"
+            "Sift-${VER}-windows-x64-setup.exe"
+            "Sift-${VER}-windows-x64.zip"
+            "Sift-${VER}-windows-arm64-setup.exe"
+            "Sift-${VER}-windows-arm64.zip"
+            "Sift-${VER}-linux-x86_64.AppImage"
+            "Sift-${VER}-linux-x86_64.deb"
+            "Sift-${VER}-linux-amd64-headless.tar.gz"
+            "Sift-${VER}-linux-arm64.AppImage"
+            "Sift-${VER}-linux-arm64.deb"
+            "Sift-${VER}-linux-arm64-headless.tar.gz"
+          )
+
+          missing=0
+          for f in "${expected[@]}"; do
+            if [ ! -f "release-assets/$f" ]; then
+              echo "::error::缺少目标发布产物: $f"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            ls -la release-assets
+            exit 1
+          fi
+
+          (
+            cd release-assets
+            sha256sum "${expected[@]}" > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+      - name: 生成结构化 Release Notes（适配软件内更新日志解析）
+        run: |
+          VER="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          cat > release-notes.md << EOF
+          # Sift · 析流 ${TAG}
+
+          跨平台极简全能链接解析与下载工具 —— Tauri 2 + React 19 晴川日夜界面 + 纯 Go 1.25 统一单引擎（内置静态 yt-dlp / FFmpeg / QuickJS，零 Python 常驻进程，完全脱离本机环境独立运行）。
+
+          ### 新功能
+          - 手机端零 App 远程访问（Web / PWA）：支持仅本机、局域网、Tailscale 私有内网免密直连与内置 Cloudflare Quick Tunnel 一键临时公网域名，支持扫码配对与在线预览
+          - 飞书 & Telegram 机器人遥控：内置飞书 WebSocket 长连接与 Telegram Long Polling，随时发送链接远程解析并触发下载，配备白名单鉴权与加密存储
+          - 资料库字幕全文检索与跨来源重复文件提醒：自动索引 .srt / .vtt / .ass / .ssa / .lrc 字幕原句与时间码，直链 MP4 等文件按类型归类并做 SHA-256 同文件检测
+          - 下载页双队列与资料库全分类支持单选、Shift 连选、全选与批量操作；解析框自动拆分无空格紧贴拼接链接
+          - [macOS] 新增 Apple Silicon (arm64) 与 Intel (x86_64) 双架构自包含签名版 DMG，零 Homebrew/外部动态库依赖
+          - [Windows] 新增 x64 与 ARM64 双架构 NSIS 安装包与免安装便携压缩包
+          - [Linux] 新增 x86_64 与 ARM64 桌面端（.AppImage / .deb）及无头服务端版（-headless.tar.gz），适配 NAS / VPS / 树莓派部署
+
+          ### 优化与修复
+          - 修复 YouTube 外挂字幕触发 429 限流问题并新增 B站 WBI 原生字幕兜底，片段下载自动对齐字幕时间轴
+          - 截取视频片段补充帧级精确剪裁与无损直切的利弊说明，原生直链流支持精确片段剪裁
+          - 已下载状态移至卡片标签栏，下载按钮保持可再次点击下载其他清晰度；小窗模式补充封面缩略图与来源网站显示
+          - 软件内通知升级为 Top-Layer 顶层浮窗，始终清晰显示在弹窗与模糊遮罩最前方；优化资料库搜索框圆角聚焦效果
+          - 删除文件时自动清理仅剩 .DS_Store / Thumbs.db 等系统元数据的空打包文件夹
+
+          ### 平台与安装说明
+          - [macOS] 本版采用 Ad-hoc 本地签名；首次打开如提示「无法验证开发者」或「已损坏」，请在终端执行 \`xattr -cr /Applications/Sift.app\` 或在访达中右键选择「打开」
+          - [Windows] 首次运行安装程序或便携版如出现 SmartScreen 拦截提示，请点击「更多信息」→「仍要运行」；Windows ARM64 版原生运行 Go 引擎、Tauri 宿主与 FFmpeg，未提供原生 win-arm64 的辅助工具通过 Win11 Prism 自动兼容
+          - [Linux] AppImage 首次运行请先执行 \`chmod +x Sift-${VER}-linux-*.AppImage\`；无头服务端版解压后运行 \`./start.sh\` 即可启动 Web/PWA 与机器人服务
+          - B站 4K/杜比画质与外挂/AI 字幕、夸克/百度网盘下载需先在右上角「账号中心」完成登录；完整校验和见 \`SHA256SUMS.txt\`
+
+          ## 发布产物清单
+
+          | 平台 | 架构 | 文件名 |
+          | --- | --- | --- |
+          | macOS | Apple Silicon (arm64) | \`Sift-${VER}-macos-arm64.dmg\` |
+          | macOS | Intel (x86_64) | \`Sift-${VER}-macos-x86_64.dmg\` |
+          | Windows | x64（安装版 / 便携版） | \`Sift-${VER}-windows-x64-setup.exe\` / \`Sift-${VER}-windows-x64.zip\` |
+          | Windows | ARM64（安装版 / 便携版） | \`Sift-${VER}-windows-arm64-setup.exe\` / \`Sift-${VER}-windows-arm64.zip\` |
+          | Linux 桌面端 | x86_64 | \`Sift-${VER}-linux-x86_64.AppImage\` / \`Sift-${VER}-linux-x86_64.deb\` |
+          | Linux 桌面端 | ARM64 | \`Sift-${VER}-linux-arm64.AppImage\` / \`Sift-${VER}-linux-arm64.deb\` |
+          | Linux 无头服务端 | amd64 / arm64 | \`Sift-${VER}-linux-amd64-headless.tar.gz\` / \`Sift-${VER}-linux-arm64-headless.tar.gz\` |
+          | 校验和 | 全部产物 | \`SHA256SUMS.txt\` |
+          EOF
+
+      - name: 创建或更新 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          TITLE="Sift · 析流 ${TAG}"
+          DRAFT_FLAG=""
+          if [ "${{ inputs.draft }}" = "true" ]; then
+            DRAFT_FLAG="--draft"
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TITLE" --notes-file release-notes.md
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "$TITLE" \
+              --notes-file release-notes.md \
+              $DRAFT_FLAG
+          fi

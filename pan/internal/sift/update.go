@@ -17,11 +17,12 @@ import (
 var DefaultUpdateRepo = firstNonEmpty(strings.TrimSpace(os.Getenv("SIFT_UPDATE_REPO")), "kaii9/sift")
 
 var (
-	reWinAsset = regexp.MustCompile(`^(?:Sift|LinkDownloader)-(\d+(?:\.\d+)*)-windows(?:-setup\.exe|\.zip)$`)
-	reMacAsset = regexp.MustCompile(`^(?:Sift|LinkDownloader)-(\d+(?:\.\d+)*)-macos(?:-(arm64|x86_64|universal))?\.(?:dmg|zip)$`)
-	reDigits   = regexp.MustCompile(`\d+`)
-	reBullet   = regexp.MustCompile(`^(?:[-*+•]|\d+[.、])\s+(.*)$`)
-	rePlatTag  = regexp.MustCompile(`^[\[【(（]\s*([^\]】)）]{1,12})\s*[\]】)）]\s*[:：]?\s*(.*)$`)
+	reWinAsset   = regexp.MustCompile(`^(?:Sift|LinkDownloader)-(\d+(?:\.\d+)*)-windows(?:-(x64|x86_64|amd64|arm64|aarch64))?(?:-setup\.exe|\.zip)$`)
+	reMacAsset   = regexp.MustCompile(`^(?:Sift|LinkDownloader)-(\d+(?:\.\d+)*)-macos(?:-(arm64|aarch64|x86_64|amd64|x64|universal))?\.(?:dmg|zip)$`)
+	reLinuxAsset = regexp.MustCompile(`^(?:Sift|LinkDownloader)-(\d+(?:\.\d+)*)-linux-(x86_64|amd64|x64|arm64|aarch64)(?:-headless\.tar\.gz|\.(?:AppImage|deb))$`)
+	reDigits     = regexp.MustCompile(`\d+`)
+	reBullet     = regexp.MustCompile(`^(?:[-*+•]|\d+[.、])\s+(.*)$`)
+	rePlatTag    = regexp.MustCompile(`^[\[【(（]\s*([^\]】)）]{1,12})\s*[\]】)）]\s*[:：]?\s*(.*)$`)
 )
 
 type ReleaseSection struct {
@@ -85,24 +86,66 @@ func compareVersions(a, b string) int {
 	return 0
 }
 
-func assetRank(platform, name, arch string) int {
-	if platform == "windows" {
+func normalizeReleaseArch(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "amd64", "x64", "x86_64":
+		return "x86_64"
+	case "arm64", "aarch64":
+		return "arm64"
+	case "universal":
+		return "universal"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+func assetRank(platform, name, assetArch, wantArch string) int {
+	want := normalizeReleaseArch(wantArch)
+	got := normalizeReleaseArch(assetArch)
+
+	switch platform {
+	case "windows":
+		isSetup := 0
 		if strings.HasSuffix(name, "-setup.exe") {
-			return 2
+			isSetup = 2
 		}
-		return 1
+		if got == "" {
+			// Legacy un-arched naming (e.g. Sift-2.7.0-windows-setup.exe / .zip)
+			return 1 + isSetup
+		}
+		if got == want {
+			return 10 + isSetup
+		}
+		return -1
+
+	case "linux":
+		if got != want {
+			return -1
+		}
+		switch {
+		case strings.HasSuffix(name, ".AppImage"):
+			return 30
+		case strings.HasSuffix(name, ".deb"):
+			return 20
+		case strings.HasSuffix(name, "-headless.tar.gz"):
+			return 5
+		default:
+			return -1
+		}
+
+	default: // macos
+		isDmg := 0
+		if strings.HasSuffix(name, ".dmg") {
+			isDmg = 10
+		}
+		if got == want {
+			return isDmg + 3
+		}
+		if got == "universal" || got == "" {
+			return isDmg + 2
+		}
+		return -1
 	}
-	isDmg := 0
-	if strings.HasSuffix(name, ".dmg") {
-		isDmg = 10
-	}
-	if strings.Contains(name, "-"+arch+".") {
-		return isDmg + 3
-	}
-	if strings.Contains(name, "-universal.") || strings.HasSuffix(name, "-macos.dmg") || strings.HasSuffix(name, "-macos.zip") {
-		return isDmg + 2
-	}
-	return -1
 }
 
 func ParseRelease(raw []byte, platform, current, arch string) *ReleaseInfo {
@@ -110,25 +153,29 @@ func ParseRelease(raw []byte, platform, current, arch string) *ReleaseInfo {
 	if json.Unmarshal(raw, &data) != nil {
 		return nil
 	}
-	rx := reWinAsset
-	if platform == "macos" {
+	var rx *regexp.Regexp
+	switch platform {
+	case "macos":
 		rx = reMacAsset
+	case "linux":
+		rx = reLinuxAsset
+	default:
+		platform = "windows"
+		rx = reWinAsset
 	}
 	if arch == "" {
 		arch = runtime.GOARCH
-		if arch == "amd64" {
-			arch = "x86_64"
-		}
 	}
+	arch = normalizeReleaseArch(arch)
 	var bestVer string
 	bestRank := -1
 	bestIdx := -1
 	for i, a := range data.Assets {
 		m := rx.FindStringSubmatch(a.Name)
-		if len(m) < 2 {
+		if len(m) < 3 {
 			continue
 		}
-		rank := assetRank(platform, a.Name, arch)
+		rank := assetRank(platform, a.Name, m[2], arch)
 		if rank < 0 {
 			continue
 		}
@@ -164,10 +211,23 @@ func ParseRelease(raw []byte, platform, current, arch string) *ReleaseInfo {
 
 func parseReleaseNotes(body, platform string) []ReleaseSection {
 	lines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
-	mine := map[string]bool{"macOS": true, "Mac": true, "OSX": true}
-	other := map[string]bool{"Windows": true, "Win": true, "PC": true}
-	if platform == "windows" {
-		mine, other = other, mine
+	tagGroups := map[string]map[string]bool{
+		"macos":   {"macos": true, "mac": true, "osx": true},
+		"windows": {"windows": true, "win": true, "pc": true},
+		"linux":   {"linux": true, "ubuntu": true, "debian": true, "appimage": true, "headless": true},
+	}
+	mine := tagGroups[platform]
+	if mine == nil {
+		mine = tagGroups["windows"]
+	}
+	other := map[string]bool{}
+	for k, grp := range tagGroups {
+		if k == platform {
+			continue
+		}
+		for tag := range grp {
+			other[tag] = true
+		}
 	}
 	var sections []ReleaseSection
 	var cur *ReleaseSection
@@ -191,7 +251,7 @@ func parseReleaseNotes(body, platform string) []ReleaseSection {
 		}
 		item := strings.TrimSpace(m[1])
 		if tm := rePlatTag.FindStringSubmatch(item); len(tm) == 3 {
-			tag := strings.TrimSpace(tm[1])
+			tag := strings.ToLower(strings.TrimSpace(tm[1]))
 			if other[tag] {
 				continue
 			}
@@ -220,8 +280,11 @@ func CheckOfficialUpdate(ctx context.Context, repo, current, proxyStr string) (U
 		return UpdateCheckResult{Configured: false, Current: current}, nil
 	}
 	plat := "windows"
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		plat = "macos"
+	case "linux":
+		plat = "linux"
 	}
 	client := NewHTTPClient(proxyStr, 12*time.Second)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,

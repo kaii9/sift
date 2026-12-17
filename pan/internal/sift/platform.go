@@ -18,20 +18,27 @@ func ExeName(stem string) string {
 }
 
 func OSNameLabel() string {
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		return "macOS"
-	}
-	if runtime.GOOS == "windows" {
+	case "windows":
 		return "Windows"
+	case "linux":
+		return "Linux"
+	default:
+		return runtime.GOOS
 	}
-	return runtime.GOOS
 }
 
 func FileManagerName() string {
-	if runtime.GOOS == "darwin" {
+	switch runtime.GOOS {
+	case "darwin":
 		return "访达"
+	case "windows":
+		return "资源管理器"
+	default:
+		return "文件管理器"
 	}
-	return "资源管理器"
 }
 
 func CryptoStoreLabel() string {

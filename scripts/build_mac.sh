@@ -7,22 +7,63 @@ cd "$(dirname "$0")/.."
 [ -d "$HOME/.local/rust/bin" ] && export PATH="$HOME/.local/rust/bin:$PATH"
 
 APP_NAME="Sift"
-ARCH="$(uname -m)"
+HOST_ARCH="$(uname -m)"
+RAW_ARCH="${SIFT_TARGET_ARCH:-$HOST_ARCH}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --arch)
+      RAW_ARCH="${2:-}"
+      shift 2
+      ;;
+    --arch=*)
+      RAW_ARCH="${1#*=}"
+      shift
+      ;;
+    *)
+      echo "未知参数：$1（用法：$0 [--arch arm64|x86_64]）" >&2
+      exit 1
+      ;;
+  esac
+done
+
+case "$RAW_ARCH" in
+  arm64|aarch64)
+    ARCH="arm64"
+    RUST_TARGET="aarch64-apple-darwin"
+    ;;
+  x86_64|amd64|x64)
+    ARCH="x86_64"
+    RUST_TARGET="x86_64-apple-darwin"
+    ;;
+  *)
+    echo "不支持的 macOS 架构：$RAW_ARCH（仅支持 arm64 / x86_64）" >&2
+    exit 1
+    ;;
+esac
+
 VER="$(grep -E 'AppVersion\s*=' pan/internal/sift/settings.go | sed -E 's/.*"([^"]+)".*/\1/')"
 
 echo "=== 1/4 编译统一 Go 1.25 引擎并准备内置 yt-dlp / ffmpeg / QuickJS（$ARCH）==="
-./scripts/build_engine_mac.sh
+./scripts/build_engine_mac.sh --arch "$ARCH"
 
-echo "=== 2/4 编译 Sift 前端与 Tauri 2 原生宿主 ==="
+echo "=== 2/4 编译 Sift 前端与 Tauri 2 原生宿主（目标：$RUST_TARGET）==="
 pushd desktop >/dev/null
 if [ ! -d "node_modules" ]; then
-  npm install
+  npm ci 2>/dev/null || npm install
 fi
 npm run build
-npx tauri build --bundles app
+if [ "$ARCH" = "$HOST_ARCH" ]; then
+  npx tauri build --bundles app
+  TAURI_APP="desktop/src-tauri/target/release/bundle/macos/${APP_NAME}.app"
+else
+  if command -v rustup >/dev/null 2>&1; then
+    rustup target add "$RUST_TARGET"
+  fi
+  npx tauri build --target "$RUST_TARGET" --bundles app
+  TAURI_APP="desktop/src-tauri/target/${RUST_TARGET}/release/bundle/macos/${APP_NAME}.app"
+fi
 popd >/dev/null
 
-TAURI_APP="desktop/src-tauri/target/release/bundle/macos/${APP_NAME}.app"
 APP_BUNDLE="dist/${APP_NAME}.app"
 if [ ! -d "$TAURI_APP" ]; then
   echo "构建失败：未生成 ${TAURI_APP}" >&2
@@ -49,9 +90,6 @@ chmod +x "${RES_DIR}/yt-dlp/yt-dlp"
 
 # 内置静态链接版 ffmpeg / ffprobe（完全脱离本机 Homebrew 与系统环境）
 FF_SRC_DIR="pan/bin/ffmpeg"
-if [ -x "ffmpeg/ffmpeg" ] && [ -x "ffmpeg/ffprobe" ]; then
-  FF_SRC_DIR="ffmpeg"
-fi
 if [ ! -x "${FF_SRC_DIR}/ffmpeg" ] || [ ! -x "${FF_SRC_DIR}/ffprobe" ]; then
   echo "构建失败：缺少静态编译版 ffmpeg / ffprobe（${FF_SRC_DIR}）" >&2
   exit 1
@@ -66,7 +104,7 @@ if [ -x "pan/bin/qjs" ]; then
   chmod +x "${RES_DIR}/qjs"
 fi
 
-# 校验整个 .app 内所有关键二进制完全不依赖 /opt/homebrew 或 /usr/local
+# 校验整个 .app 内所有关键二进制：1) 零 Homebrew/本机动态库依赖；2) 支持目标 ARCH
 for bin in \
   "${APP_BUNDLE}/Contents/MacOS/sift" \
   "${RES_DIR}/sift-engine" \
@@ -74,10 +112,19 @@ for bin in \
   "${RES_DIR}/ffmpeg/ffmpeg" \
   "${RES_DIR}/ffmpeg/ffprobe" \
   "${RES_DIR}/qjs"; do
-  if [ -f "$bin" ] && otool -L "$bin" | grep -qE '/opt/homebrew|/usr/local|/opt/local'; then
-    echo "构建失败：检测到本机外部动态库依赖：$bin" >&2
-    otool -L "$bin" | grep -E '/opt/homebrew|/usr/local|/opt/local' >&2
-    exit 1
+  if [ -f "$bin" ]; then
+    if otool -L "$bin" | grep -qE '/opt/homebrew|/usr/local|/opt/local'; then
+      echo "构建失败：检测到本机外部动态库依赖：$bin" >&2
+      otool -L "$bin" | grep -E '/opt/homebrew|/usr/local|/opt/local' >&2
+      exit 1
+    fi
+    if command -v lipo >/dev/null 2>&1; then
+      bin_archs="$(lipo -archs "$bin" 2>/dev/null || true)"
+      if [ -n "$bin_archs" ] && ! echo " $bin_archs " | grep -q " $ARCH "; then
+        echo "构建失败：二进制架构不匹配目标 ${ARCH}：$bin (实际: $bin_archs)" >&2
+        exit 1
+      fi
+    fi
   fi
 done
 
