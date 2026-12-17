@@ -182,6 +182,7 @@ type RemoteStatus struct {
 	Port             int      `json:"port"`
 	TrustTailscale   bool     `json:"trustTailscale"`
 	ListenAddr       string   `json:"listenAddr"`
+	LoopbackAddr     string   `json:"loopbackAddr,omitempty"`
 	URLs             []string `json:"urls"`
 	PairURLs         []string `json:"pairUrls"`
 	QRDataURL        string   `json:"qrDataUrl,omitempty"`
@@ -212,8 +213,11 @@ type remoteServer struct {
 	mu             sync.Mutex
 	httpSrv        *http.Server
 	listener       net.Listener
+	loopbackSrv    *http.Server
+	loopbackLn     net.Listener
 	running        bool
 	listenAdr      string
+	loopbackAdr    string
 	bindMode       string
 	port           int
 	trustTailscale bool
@@ -399,19 +403,62 @@ func (rs *remoteServer) resolveBindAddr(bindMode string, port int) string {
 	}
 }
 
+func needCompanionLoopback(addr, bindMode string) bool {
+	if bindMode != "tailscale" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return false
+	}
+	return true
+}
+
+func primaryLoopbackAddr(listenAddr string, port int) string {
+	host, portStr, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		return ""
+	}
+	if portStr == "" && port > 0 {
+		portStr = strconv.Itoa(port)
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		if portStr != "" {
+			return net.JoinHostPort("127.0.0.1", portStr)
+		}
+		return ""
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return listenAddr
+	}
+	return ""
+}
+
 func (rs *remoteServer) startOnAddr(addr, bindMode string, port int) error {
+	return rs.startOnAddrWithCompanion(addr, bindMode, port, "")
+}
+
+func (rs *remoteServer) startOnAddrWithCompanion(addr, bindMode string, port int, explicitCompanionAddr string) error {
 	rs.mu.Lock()
-	if rs.running && rs.listenAdr == addr {
-		rs.bindMode = bindMode
+	if rs.running && rs.listenAdr == addr && rs.bindMode == bindMode && explicitCompanionAddr == "" {
 		if port > 0 {
 			rs.port = port
 		}
 		rs.mu.Unlock()
 		return nil
 	}
-	oldSrv := rs.detachLocked()
+	oldSrv, oldLoopbackSrv := rs.detachLocked()
 	rs.mu.Unlock()
 	shutdownHTTPServer(oldSrv)
+	shutdownHTTPServer(oldLoopbackSrv)
 
 	rs.mu.Lock()
 	if _, err := rs.ensureTokenLocked(); err != nil {
@@ -432,16 +479,42 @@ func (rs *remoteServer) startOnAddr(addr, bindMode string, port int) error {
 			actualPort = p
 		}
 	}
+	handler := rs.routes()
 	sseStop := make(chan struct{})
 	httpSrv := &http.Server{
-		Handler:           rs.routes(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+
+	loopbackAdr := primaryLoopbackAddr(actualAddr, actualPort)
+	var loopbackLn net.Listener
+	var loopbackSrv *http.Server
+	companionTarget := strings.TrimSpace(explicitCompanionAddr)
+	if companionTarget == "" && needCompanionLoopback(actualAddr, bindMode) && actualPort > 0 {
+		companionTarget = fmt.Sprintf("127.0.0.1:%d", actualPort)
+	}
+	if companionTarget != "" {
+		if cln, cerr := net.Listen("tcp", companionTarget); cerr == nil {
+			loopbackLn = cln
+			loopbackAdr = cln.Addr().String()
+			loopbackSrv = &http.Server{
+				Handler:           handler,
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       120 * time.Second,
+			}
+		} else {
+			log.Printf("[remote] companion loopback listener %s unavailable (Tailscale listener remains active): %v", companionTarget, cerr)
+		}
+	}
+
 	rs.listener = ln
 	rs.httpSrv = httpSrv
+	rs.loopbackLn = loopbackLn
+	rs.loopbackSrv = loopbackSrv
 	rs.running = true
 	rs.listenAdr = actualAddr
+	rs.loopbackAdr = loopbackAdr
 	rs.bindMode = bindMode
 	rs.port = actualPort
 	rs.lastErr = ""
@@ -459,29 +532,48 @@ func (rs *remoteServer) startOnAddr(addr, bindMode string, port int) error {
 			rs.mu.Unlock()
 		}
 	}()
+	if loopbackSrv != nil && loopbackLn != nil {
+		go func() {
+			if err := loopbackSrv.Serve(loopbackLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Printf("[remote] companion loopback serve error: %v", err)
+				rs.mu.Lock()
+				if rs.loopbackSrv == loopbackSrv {
+					rs.loopbackSrv = nil
+					rs.loopbackLn = nil
+					rs.loopbackAdr = ""
+				}
+				rs.mu.Unlock()
+			}
+		}()
+	}
 	return nil
 }
 
 func (rs *remoteServer) Stop() {
 	rs.tunnel.stop()
 	rs.mu.Lock()
-	oldSrv := rs.detachLocked()
+	oldSrv, oldLoopbackSrv := rs.detachLocked()
 	rs.mu.Unlock()
 	shutdownHTTPServer(oldSrv)
+	shutdownHTTPServer(oldLoopbackSrv)
 }
 
-func (rs *remoteServer) detachLocked() *http.Server {
+func (rs *remoteServer) detachLocked() (*http.Server, *http.Server) {
 	if rs.sseStop != nil {
 		close(rs.sseStop)
 		rs.sseStop = nil
 	}
 	srv := rs.httpSrv
+	loopSrv := rs.loopbackSrv
 	rs.httpSrv = nil
 	rs.listener = nil
+	rs.loopbackSrv = nil
+	rs.loopbackLn = nil
 	rs.running = false
 	rs.listenAdr = ""
+	rs.loopbackAdr = ""
 	rs.lastErr = ""
-	return srv
+	return srv, loopSrv
 }
 
 func shutdownHTTPServer(srv *http.Server) {
@@ -501,6 +593,7 @@ func (rs *remoteServer) Status() RemoteStatus {
 	rs.mu.Lock()
 	running := rs.running
 	listenAddr := rs.listenAdr
+	loopbackAddr := rs.loopbackAdr
 	bindMode := cur.RemoteBind
 	port := cur.RemotePort
 	if rs.fixedAddr != "" {
@@ -559,6 +652,7 @@ func (rs *remoteServer) Status() RemoteStatus {
 		Port:             port,
 		TrustTailscale:   trustTS,
 		ListenAddr:       listenAddr,
+		LoopbackAddr:     loopbackAddr,
 		URLs:             urls,
 		PairURLs:         pairURLs,
 		QRDataURL:        qrData,

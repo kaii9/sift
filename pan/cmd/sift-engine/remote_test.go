@@ -707,3 +707,75 @@ func TestRemoteCloudflareTunnelLifecycleAndRateLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteTailscaleCompanionLoopbackAuthAndLifecycle(t *testing.T) {
+	if !needCompanionLoopback("100.64.0.9:8787", "tailscale") {
+		t.Fatal("expected Tailscale IP to require companion loopback listener")
+	}
+	if needCompanionLoopback("127.0.0.1:8787", "tailscale") {
+		t.Fatal("loopback Tailscale fallback must not spawn duplicate loopback listener")
+	}
+	if needCompanionLoopback("0.0.0.0:8787", "lan") {
+		t.Fatal("0.0.0.0 already serves loopback and must not spawn companion listener")
+	}
+	if got := primaryLoopbackAddr("0.0.0.0:8787", 8787); got != "127.0.0.1:8787" {
+		t.Fatalf("primaryLoopbackAddr(0.0.0.0) = %q, want 127.0.0.1:8787", got)
+	}
+	if got := primaryLoopbackAddr("100.64.0.9:8787", 8787); got != "" {
+		t.Fatalf("primaryLoopbackAddr(tailscale) = %q, want empty", got)
+	}
+
+	_, _, rs, _ := newTestRemoteEnv(t, "loopback-companion-token-012345")
+	rs.mu.Lock()
+	rs.trustTailscale = true
+	rs.mu.Unlock()
+
+	if err := rs.startOnAddrWithCompanion("127.0.0.1:0", "tailscale", 0, "127.0.0.1:0"); err != nil {
+		t.Fatalf("startOnAddrWithCompanion: %v", err)
+	}
+	st := rs.Status()
+	if !st.Running || st.ListenAddr == "" || st.LoopbackAddr == "" || st.LoopbackAddr == st.ListenAddr {
+		t.Fatalf("expected distinct active primary and companion loopback listeners, got %+v", st)
+	}
+
+	// Unauthenticated request to companion loopback MUST be rejected with 401 even when trustTailscale=true
+	noAuthReq, _ := http.NewRequest(http.MethodPost, "http://"+st.LoopbackAddr+"/api/rpc", strings.NewReader(`{"method":"ping"}`))
+	noAuthResp, err := http.DefaultClient.Do(noAuthReq)
+	if err != nil {
+		t.Fatalf("loopback no-auth request failed: %v", err)
+	}
+	noAuthResp.Body.Close()
+	if noAuthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("loopback without token expected 401 even with trustTailscale=true, got %d", noAuthResp.StatusCode)
+	}
+
+	// Authenticated Bearer request to companion loopback succeeds (sift-cli local bridge path)
+	authReq, _ := http.NewRequest(http.MethodPost, "http://"+st.LoopbackAddr+"/api/rpc", strings.NewReader(`{"method":"capabilities"}`))
+	authReq.Header.Set("Authorization", "Bearer loopback-companion-token-012345")
+	authResp, err := http.DefaultClient.Do(authReq)
+	if err != nil {
+		t.Fatalf("loopback auth request failed: %v", err)
+	}
+	var capBody struct {
+		Result map[string]any `json:"result"`
+		Error  string         `json:"error"`
+	}
+	_ = json.NewDecoder(authResp.Body).Decode(&capBody)
+	authResp.Body.Close()
+	if authResp.StatusCode != http.StatusOK || capBody.Error != "" || capBody.Result["subtitleSearch"] != true {
+		t.Fatalf("companion loopback capabilities failed: status=%d body=%+v", authResp.StatusCode, capBody)
+	}
+
+	// Stop closes BOTH primary and companion listeners cleanly
+	loopAddr := st.LoopbackAddr
+	rs.Stop()
+	if rs.Status().Running || rs.Status().LoopbackAddr != "" {
+		t.Fatalf("expected stopped remote status with empty loopbackAddr, got %+v", rs.Status())
+	}
+	afterReq, _ := http.NewRequest(http.MethodPost, "http://"+loopAddr+"/api/rpc", strings.NewReader(`{"method":"ping"}`))
+	afterReq.Header.Set("Authorization", "Bearer loopback-companion-token-012345")
+	if resp, err := (&http.Client{Timeout: 500 * time.Millisecond}).Do(afterReq); err == nil {
+		resp.Body.Close()
+		t.Fatalf("expected companion loopback listener closed after Stop(), got status %d", resp.StatusCode)
+	}
+}

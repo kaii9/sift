@@ -55,6 +55,7 @@ export interface RemoteStatus {
   port: number;
   trustTailscale?: boolean;
   listenAddr: string;
+  loopbackAddr?: string;
   urls: string[];
   pairUrls: string[];
   qrDataUrl?: string;
