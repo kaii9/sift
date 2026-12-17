@@ -1,4 +1,4 @@
-# 自动检查：每次推送到 main、每个 Pull Request 都跑一遍（Windows + macOS 双平台）
+# 自动检查：每次推送到 main、每个 Pull Request 都跑一遍（Windows + macOS + Linux 三平台）
 name: 检查
 
 on:
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-latest, ubuntu-24.04]
     defaults:
       run:
         working-directory: pan
@@ -59,9 +59,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-latest, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
+      - name: 安装 Linux 桌面端构建依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
       - uses: actions/setup-node@v4
         with:
           node-version: '22'

@@ -16,8 +16,10 @@ import {
   Moon,
   Palette,
   RefreshCw,
+  Scissors,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Sun,
   Terminal,
 } from 'lucide-react';
@@ -736,6 +738,108 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
+          {/* Quick Workflow Presets */}
+          <div
+            className="space-y-2 rounded-2xl p-3.5"
+            style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[0.75rem] font-medium" style={{ color: 'var(--text-secondary)' }}>
+                {tr('一键场景预设', 'Quick Workflow Presets')}
+              </p>
+              <span className="text-[0.6875rem]" style={{ color: 'var(--text-muted)' }}>
+                {tr('按用途快速切换字幕、弹幕与编码策略', 'Switch subtitles, danmaku & codec for your workflow')}
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {(() => {
+                const isEditingPreset =
+                  settings.save_subs &&
+                  !settings.save_danmaku &&
+                  !settings.burn_danmaku &&
+                  settings.codec_preference === 'compat';
+                const isDanmakuPreset =
+                  settings.save_danmaku &&
+                  settings.burn_danmaku &&
+                  settings.keep_original;
+                return (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdateSettings({
+                          save_subs: true,
+                          save_danmaku: false,
+                          burn_danmaku: false,
+                          keep_original: true,
+                          codec_preference: 'compat',
+                          embed_cover: true,
+                        });
+                        onNotify(
+                          'success',
+                          tr('已应用「剪辑素材模式」', 'Applied Editing Footage preset'),
+                          tr('保留外挂字幕、H.264 兼容编码，关闭弹幕硬烧录', 'Subtitles on, H.264 compat codec, danmaku burn-in off'),
+                        );
+                      }}
+                      className="flex items-start gap-2.5 rounded-xl p-2.5 text-left transition-colors hover:bg-[var(--bg-subtle-hover)]"
+                      style={{
+                        background: 'var(--bg-surface-solid)',
+                        border: `1px solid ${isEditingPreset ? 'var(--accent)' : 'var(--border-subtle)'}`,
+                      }}
+                    >
+                      <Scissors
+                        className="mt-0.5 h-4 w-4 shrink-0"
+                        style={{ color: isEditingPreset ? 'var(--accent)' : 'var(--text-secondary)' }}
+                      />
+                      <div className="min-w-0">
+                        <p className="text-[0.78125rem] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {tr('剪辑素材模式', 'Editing Footage')}
+                        </p>
+                        <p className="mt-0.5 text-[0.6875rem] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                          {tr('干净无弹幕原画 + H.264 兼容 + 独立字幕文件', 'Clean H.264 footage + separate subtitles, no danmaku burn-in')}
+                        </p>
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onUpdateSettings({
+                          save_subs: true,
+                          save_danmaku: true,
+                          burn_danmaku: true,
+                          keep_original: true,
+                        });
+                        onNotify(
+                          'success',
+                          tr('已应用「B站追番弹幕模式」', 'Applied Bilibili Danmaku preset'),
+                          tr('开启弹幕硬烧录，同时保留无弹幕原视频', 'Danmaku burn-in on while keeping clean original copy'),
+                        );
+                      }}
+                      className="flex items-start gap-2.5 rounded-xl p-2.5 text-left transition-colors hover:bg-[var(--bg-subtle-hover)]"
+                      style={{
+                        background: 'var(--bg-surface-solid)',
+                        border: `1px solid ${isDanmakuPreset ? 'var(--accent)' : 'var(--border-subtle)'}`,
+                      }}
+                    >
+                      <Sparkles
+                        className="mt-0.5 h-4 w-4 shrink-0"
+                        style={{ color: isDanmakuPreset ? 'var(--accent)' : 'var(--text-secondary)' }}
+                      />
+                      <div className="min-w-0">
+                        <p className="text-[0.78125rem] font-semibold" style={{ color: 'var(--text-primary)' }}>
+                          {tr('B站追番弹幕模式', 'Bilibili Danmaku')}
+                        </p>
+                        <p className="mt-0.5 text-[0.6875rem] leading-snug" style={{ color: 'var(--text-muted)' }}>
+                          {tr('自动压制弹幕版 + 保留无弹幕干净原视频', 'Hard-burned danmaku copy + preserves clean original')}
+                        </p>
+                      </div>
+                    </button>
+                  </>
+                );
+              })()}
+            </div>
+          </div>
+
           <div className="space-y-1">
             <ToggleRow
               label={tr('将封面写入视频 / 音频元数据', 'Embed Thumbnail into Media Metadata')}
@@ -1208,10 +1312,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 null,
                                 2,
                               );
+                              const plat = (bootstrap?.platform || '').toLowerCase();
                               const pathHint =
-                                bootstrap?.platform === 'windows'
+                                plat === 'win32' || plat === 'windows'
                                   ? '%APPDATA%\\sift-cli\\config.json'
-                                  : '~/Library/Application Support/sift-cli/config.json (chmod 600)';
+                                  : plat === 'linux'
+                                    ? '~/.config/sift-cli/config.json (chmod 600)'
+                                    : '~/Library/Application Support/sift-cli/config.json (chmod 600)';
                               void copyRemoteText(
                                 cliCfg,
                                 tr(`已复制 sift-cli 配置，请保存到 ${pathHint}`, `Copied sift-cli config — save to ${pathHint}`),
@@ -1219,10 +1326,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             }}
                             className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[0.71875rem] hover:bg-[var(--bg-subtle)]"
                             style={{ border: '1px solid var(--border-subtle)', color: 'var(--text-secondary)' }}
-                            title={tr(
-                              '复制 sift-cli 本机配置 JSON（需监听 127.0.0.1，如「仅本机」或「家庭局域网」模式）',
-                              'Copy sift-cli local config JSON (requires loopback listener such as Localhost or LAN mode)',
-                            )}
+                            title={
+                              remoteStatus.loopbackAddr
+                                ? tr(
+                                    `复制 sift-cli 本机配置 JSON（本机已自动监听 ${remoteStatus.loopbackAddr}）`,
+                                    `Copy sift-cli local config JSON (loopback ready at ${remoteStatus.loopbackAddr})`,
+                                  )
+                                : tr(
+                                    '复制 sift-cli 本机配置 JSON（需本机 127.0.0.1 监听端口可用）',
+                                    'Copy sift-cli local config JSON (requires local 127.0.0.1 listener)',
+                                  )
+                            }
                           >
                             <Terminal className="h-3 w-3" />
                             <span>{tr('复制 CLI 配置', 'Copy CLI Config')}</span>
