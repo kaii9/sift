@@ -175,7 +175,7 @@ if [ "$MODE" = "desktop" ] || [ "$MODE" = "all" ]; then
   export NO_STRIP=true
   export APPIMAGE_EXTRACT_AND_RUN=1
   pushd desktop >/dev/null
-  npx tauri build --verbose --bundles deb,appimage --config src-tauri/tauri.linux.conf.json
+  npx tauri build --verbose --bundles deb,appimage --config src-tauri/tauri.linux.bundle.conf.json
   popd >/dev/null
 
   DEB_SRC="$(find desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' | head -n 1)"
