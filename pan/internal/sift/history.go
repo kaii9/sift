@@ -100,11 +100,12 @@ var platformKeys = map[string]string{
 	"123云盘": "pan123", "Mega": "mega", "Telegram": "telegram", "BT 种子": "torrent",
 }
 
-// History manages SQLite history.db (Schema v10, WAL mode, 100% compatible with existing DBs).
+// History manages SQLite history.db (Schema v11, WAL mode, 100% compatible with existing DBs).
 type History struct {
-	mu     sync.Mutex
-	db     *sql.DB
-	thumbs *ThumbCache
+	mu        sync.Mutex
+	syncSubMu sync.Mutex
+	db        *sql.DB
+	thumbs    *ThumbCache
 }
 
 func OpenHistory(dataDir string, thumbs *ThumbCache) (*History, error) {

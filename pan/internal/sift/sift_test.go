@@ -612,3 +612,34 @@ func TestDetectLinksSplitsGluedURLs(t *testing.T) {
 		t.Fatalf("legitimate ?url= redirect should not be split: %+v", got3.VideoURLs)
 	}
 }
+
+func TestDefaultDataDirCrossPlatform(t *testing.T) {
+	noneExist := func(string) bool { return false }
+
+	if got := defaultDataDirFor("darwin", "/Users/demo", "", "", "", noneExist); got != filepath.Join("/Users/demo", "Library", "Application Support", "VideoDownloader") {
+		t.Fatalf("darwin defaultDataDir mismatch: %q", got)
+	}
+	if got := defaultDataDirFor("windows", "/Users/demo", "", "/AppData/Roaming", "", noneExist); got != filepath.Join("/AppData/Roaming", "VideoDownloader") {
+		t.Fatalf("windows defaultDataDir mismatch: %q", got)
+	}
+	if got := defaultDataDirFor("linux", "/home/demo", "", "", "", noneExist); got != filepath.Join("/home/demo", ".local", "share", "VideoDownloader") {
+		t.Fatalf("linux fresh XDG defaultDataDir mismatch: %q", got)
+	}
+	customXDG := filepath.Join(t.TempDir(), "xdg-data")
+	if got := defaultDataDirFor("linux", "/home/demo", "", "", customXDG, noneExist); got != filepath.Join(customXDG, "VideoDownloader") {
+		t.Fatalf("linux custom XDG_DATA_HOME mismatch: %q", got)
+	}
+	// Relative XDG_DATA_HOME must be ignored per XDG Base Directory spec
+	if got := defaultDataDirFor("linux", "/home/demo", "", "", "relative/path", noneExist); got != filepath.Join("/home/demo", ".local", "share", "VideoDownloader") {
+		t.Fatalf("linux relative XDG_DATA_HOME should fall back to ~/.local/share: %q", got)
+	}
+	// Preserve legacy ~/VideoDownloader when it already exists and XDG dir does not
+	legacyExists := func(p string) bool { return p == filepath.Join("/home/demo", "VideoDownloader") }
+	if got := defaultDataDirFor("linux", "/home/demo", "", "", "", legacyExists); got != filepath.Join("/home/demo", "VideoDownloader") {
+		t.Fatalf("linux legacy fallback mismatch: %q", got)
+	}
+	// VIDEODL_DATA_DIR override wins on every platform
+	if got := defaultDataDirFor("linux", "/home/demo", "/custom/root", "", customXDG, legacyExists); got != filepath.Join("/custom/root", "VideoDownloader") {
+		t.Fatalf("VIDEODL_DATA_DIR override mismatch: %q", got)
+	}
+}

@@ -17,23 +17,48 @@ const (
 )
 
 // DefaultDataDir returns the persistent user data directory:
-//   - VIDEODL_DATA_DIR / APPDATA override if set
+//   - VIDEODL_DATA_DIR override if set
 //   - macOS:   ~/Library/Application Support/VideoDownloader
 //   - Windows: %APPDATA%\VideoDownloader
+//   - Linux:   $XDG_DATA_HOME/VideoDownloader or ~/.local/share/VideoDownloader
+//     (preserving legacy ~/VideoDownloader if it already exists on disk)
 func DefaultDataDir() string {
-	if env := os.Getenv("VIDEODL_DATA_DIR"); env != "" {
-		return filepath.Join(env, "VideoDownloader")
+	home, _ := os.UserHomeDir()
+	return defaultDataDirFor(
+		runtime.GOOS,
+		home,
+		os.Getenv("VIDEODL_DATA_DIR"),
+		os.Getenv("APPDATA"),
+		os.Getenv("XDG_DATA_HOME"),
+		func(p string) bool {
+			st, err := os.Stat(p)
+			return err == nil && st.IsDir()
+		},
+	)
+}
+
+func defaultDataDirFor(goos, home, videodlEnv, appdata, xdgDataHome string, dirExists func(string) bool) string {
+	if videodlEnv != "" {
+		return filepath.Join(videodlEnv, "VideoDownloader")
 	}
-	if runtime.GOOS == "windows" {
-		if appdata := os.Getenv("APPDATA"); appdata != "" {
+	if goos == "windows" {
+		if appdata != "" {
 			return filepath.Join(appdata, "VideoDownloader")
 		}
+		return filepath.Join(home, "VideoDownloader")
 	}
-	home, _ := os.UserHomeDir()
-	if runtime.GOOS == "darwin" {
+	if goos == "darwin" {
 		return filepath.Join(home, "Library", "Application Support", "VideoDownloader")
 	}
-	return filepath.Join(home, "VideoDownloader")
+	if xdgDataHome != "" && filepath.IsAbs(xdgDataHome) {
+		return filepath.Join(xdgDataHome, "VideoDownloader")
+	}
+	xdgDefault := filepath.Join(home, ".local", "share", "VideoDownloader")
+	legacy := filepath.Join(home, "VideoDownloader")
+	if dirExists != nil && !dirExists(xdgDefault) && dirExists(legacy) {
+		return legacy
+	}
+	return xdgDefault
 }
 
 // DefaultDownloadDir returns the default download directory.

@@ -131,6 +131,16 @@ func isIndexableSubtitleExt(ext string) bool {
 // or adjacent to a download record without bleeding across sibling records that
 // share a flat download folder.
 func discoverRecordSubtitles(primaryPath, packageDir string, ownedFiles []string) []string {
+	return discoverRecordSubtitlesCached(primaryPath, packageDir, ownedFiles, nil)
+}
+
+type cachedDirListing struct {
+	entries    []os.DirEntry
+	mediaCount int
+	err        error
+}
+
+func discoverRecordSubtitlesCached(primaryPath, packageDir string, ownedFiles []string, dirCache map[string]cachedDirListing) []string {
 	seen := map[string]bool{}
 	var out []string
 	addIfExists := func(p string) {
@@ -167,8 +177,37 @@ func discoverRecordSubtitles(primaryPath, packageDir string, ownedFiles []string
 	if dir == "" {
 		return out
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+	cleanDir := filepath.Clean(dir)
+	var listing cachedDirListing
+	if dirCache != nil {
+		if cached, ok := dirCache[cleanDir]; ok {
+			listing = cached
+		} else {
+			entries, err := os.ReadDir(cleanDir)
+			mc := 0
+			if err == nil {
+				for _, ent := range entries {
+					if !ent.IsDir() && isMediaExt(filepath.Ext(ent.Name())) {
+						mc++
+					}
+				}
+			}
+			listing = cachedDirListing{entries: entries, mediaCount: mc, err: err}
+			dirCache[cleanDir] = listing
+		}
+	} else {
+		entries, err := os.ReadDir(cleanDir)
+		mc := 0
+		if err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() && isMediaExt(filepath.Ext(ent.Name())) {
+					mc++
+				}
+			}
+		}
+		listing = cachedDirListing{entries: entries, mediaCount: mc, err: err}
+	}
+	if listing.err != nil {
 		return out
 	}
 
@@ -178,20 +217,11 @@ func discoverRecordSubtitles(primaryPath, packageDir string, ownedFiles []string
 		stem = strings.TrimSuffix(base, filepath.Ext(base))
 	}
 
-	// Count how many media files live in dir; if this is a dedicated per-task
-	// package directory (at most 1 media file), any .srt inside belongs to it.
-	dedicatedDir := false
-	if packageDir != "" && filepath.Clean(dir) == filepath.Clean(packageDir) {
-		mediaCount := 0
-		for _, ent := range entries {
-			if !ent.IsDir() && isMediaExt(filepath.Ext(ent.Name())) {
-				mediaCount++
-			}
-		}
-		dedicatedDir = mediaCount <= 1
-	}
+	// If this is a dedicated per-task package directory (at most 1 media file),
+	// any subtitle file inside belongs to it.
+	dedicatedDir := packageDir != "" && cleanDir == filepath.Clean(packageDir) && listing.mediaCount <= 1
 
-	for _, ent := range entries {
+	for _, ent := range listing.entries {
 		if ent.IsDir() {
 			continue
 		}
@@ -202,12 +232,12 @@ func discoverRecordSubtitles(primaryPath, packageDir string, ownedFiles []string
 		}
 		if stem != "" {
 			if strings.HasPrefix(name, stem+".") || strings.EqualFold(name, stem+ext) {
-				addIfExists(filepath.Join(dir, name))
+				addIfExists(filepath.Join(cleanDir, name))
 				continue
 			}
 		}
 		if dedicatedDir {
-			addIfExists(filepath.Join(dir, name))
+			addIfExists(filepath.Join(cleanDir, name))
 		}
 	}
 	return out
@@ -229,6 +259,9 @@ type downloadSubTarget struct {
 // SyncSubtitles incrementally backfills new subtitle files, updates modified
 // subtitle files, and purges cues for moved or deleted subtitle files.
 func (h *History) SyncSubtitles() {
+	h.syncSubMu.Lock()
+	defer h.syncSubMu.Unlock()
+
 	h.mu.Lock()
 	rows, err := h.db.Query(`SELECT id, COALESCE(filepath,''), COALESCE(package_dir,''), COALESCE(owned_files,'') FROM downloads`)
 	if err != nil {
@@ -279,11 +312,12 @@ func (h *History) SyncSubtitles() {
 	var updates []subUpdate
 	var removals []subRemoval
 	validIDs := make(map[int64]bool, len(targets))
+	dirCache := make(map[string]cachedDirListing, len(targets))
 
 	for _, t := range targets {
 		validIDs[t.id] = true
 		existing := indexed[t.id]
-		found := discoverRecordSubtitles(t.filepath, t.packageDir, t.ownedFiles)
+		found := discoverRecordSubtitlesCached(t.filepath, t.packageDir, t.ownedFiles, dirCache)
 		foundSet := make(map[string]bool, len(found))
 
 		for _, fp := range found {
@@ -341,6 +375,12 @@ func (h *History) SyncSubtitles() {
 	}
 	defer tx.Rollback()
 
+	stmtInsertCue, err := tx.Prepare(`INSERT INTO subtitle_cues (history_id, file_path, lang, start_ms, end_ms, text, text_lower) VALUES (?,?,?,?,?,?,?)`)
+	if err != nil {
+		return
+	}
+	defer stmtInsertCue.Close()
+
 	for _, rem := range removals {
 		_, _ = tx.Exec(`DELETE FROM subtitle_cues WHERE history_id=? AND file_path=?`, rem.historyID, rem.filePath)
 		_, _ = tx.Exec(`DELETE FROM subtitle_files WHERE history_id=? AND file_path=?`, rem.historyID, rem.filePath)
@@ -361,10 +401,7 @@ func (h *History) SyncSubtitles() {
 			if txt == "" {
 				continue
 			}
-			_, _ = tx.Exec(
-				`INSERT INTO subtitle_cues (history_id, file_path, lang, start_ms, end_ms, text, text_lower) VALUES (?,?,?,?,?,?,?)`,
-				upd.historyID, upd.filePath, upd.lang, c.StartMS, c.EndMS, txt, strings.ToLower(txt),
-			)
+			_, _ = stmtInsertCue.Exec(upd.historyID, upd.filePath, upd.lang, c.StartMS, c.EndMS, txt, strings.ToLower(txt))
 		}
 	}
 	_ = tx.Commit()
@@ -415,6 +452,11 @@ func (h *History) syncSubtitlesForRecord(id int64, primaryPath, packageDir strin
 		return
 	}
 	defer tx.Rollback()
+	stmtInsertCue, err := tx.Prepare(`INSERT INTO subtitle_cues (history_id, file_path, lang, start_ms, end_ms, text, text_lower) VALUES (?,?,?,?,?,?,?)`)
+	if err != nil {
+		return
+	}
+	defer stmtInsertCue.Close()
 	for _, pf := range parsed {
 		_, _ = tx.Exec(`DELETE FROM subtitle_cues WHERE history_id=? AND file_path=?`, id, pf.path)
 		_, _ = tx.Exec(
@@ -426,10 +468,7 @@ func (h *History) syncSubtitlesForRecord(id int64, primaryPath, packageDir strin
 			if txt == "" {
 				continue
 			}
-			_, _ = tx.Exec(
-				`INSERT INTO subtitle_cues (history_id, file_path, lang, start_ms, end_ms, text, text_lower) VALUES (?,?,?,?,?,?,?)`,
-				id, pf.path, pf.lang, c.StartMS, c.EndMS, txt, strings.ToLower(txt),
-			)
+			_, _ = stmtInsertCue.Exec(id, pf.path, pf.lang, c.StartMS, c.EndMS, txt, strings.ToLower(txt))
 		}
 	}
 	_ = tx.Commit()
@@ -440,6 +479,11 @@ func (h *History) syncSubtitlesForRecord(id int64, primaryPath, packageDir strin
 // in the library. Unique-sized legacy files are never read from disk.
 func (h *History) backfillMissingContentHashes() {
 	h.mu.Lock()
+	var probe int
+	if err := h.db.QueryRow(`SELECT 1 FROM downloads WHERE COALESCE(filepath,'')<>'' AND COALESCE(content_sha256,'')='' LIMIT 1`).Scan(&probe); err != nil {
+		h.mu.Unlock()
+		return
+	}
 	rows, err := h.db.Query(`SELECT id, filepath, COALESCE(size,0), COALESCE(content_sha256,'') FROM downloads WHERE COALESCE(filepath,'')<>''`)
 	if err != nil {
 		h.mu.Unlock()
