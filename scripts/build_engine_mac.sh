@@ -19,7 +19,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     *)
-      echo "未知参数：$1（用法：$0 [--arch arm64|x86_64]）" >&2
+      echo "未知参数：${1}（用法：${0} [--arch arm64|x86_64]）" >&2
       exit 1
       ;;
   esac
@@ -41,7 +41,7 @@ case "$RAW_ARCH" in
     DESC_FF_SUFFIX="darwin-x64"
     ;;
   *)
-    echo "不支持的 macOS 架构：$RAW_ARCH（仅支持 arm64 / x86_64）" >&2
+    echo "不支持的 macOS 架构：${RAW_ARCH}（仅支持 arm64 / x86_64）" >&2
     exit 1
     ;;
 esac

@@ -36,17 +36,17 @@ case "$RAW_ARCH" in
     RUST_TARGET="x86_64-apple-darwin"
     ;;
   *)
-    echo "不支持的 macOS 架构：$RAW_ARCH（仅支持 arm64 / x86_64）" >&2
+    echo "不支持的 macOS 架构：${RAW_ARCH}（仅支持 arm64 / x86_64）" >&2
     exit 1
     ;;
 esac
 
 VER="$(grep -E 'AppVersion\s*=' pan/internal/sift/settings.go | sed -E 's/.*"([^"]+)".*/\1/')"
 
-echo "=== 1/4 编译统一 Go 1.25 引擎并准备内置 yt-dlp / ffmpeg / QuickJS（$ARCH）==="
-./scripts/build_engine_mac.sh --arch "$ARCH"
+echo "=== 1/4 编译统一 Go 1.25 引擎并准备内置 yt-dlp / ffmpeg / QuickJS（${ARCH}）==="
+./scripts/build_engine_mac.sh --arch "${ARCH}"
 
-echo "=== 2/4 编译 Sift 前端与 Tauri 2 原生宿主（目标：$RUST_TARGET）==="
+echo "=== 2/4 编译 Sift 前端与 Tauri 2 原生宿主（目标：${RUST_TARGET}）==="
 pushd desktop >/dev/null
 if [ ! -d "node_modules" ]; then
   npm ci 2>/dev/null || npm install

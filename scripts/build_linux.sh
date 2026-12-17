@@ -24,7 +24,7 @@ while [ $# -gt 0 ]; do
       shift
       ;;
     *)
-      echo "未知参数：$1（用法：$0 [--mode desktop|headless|all] [--arch x86_64|arm64]）" >&2
+      echo "未知参数：${1}（用法：${0} [--mode desktop|headless|all] [--arch x86_64|arm64]）" >&2
       exit 1
       ;;
   esac
@@ -33,7 +33,7 @@ done
 case "$MODE" in
   desktop|headless|all) ;;
   *)
-    echo "不支持的构建模式：$MODE（仅支持 desktop / headless / all）" >&2
+    echo "不支持的构建模式：${MODE}（仅支持 desktop / headless / all）" >&2
     exit 1
     ;;
 esac
@@ -43,8 +43,7 @@ case "$RAW_ARCH" in
     DESKTOP_ARCH="x86_64"
     HEADLESS_ARCH="amd64"
     GO_ARCH="amd64"
-    YTDLP_ASSET="yt-dlp_linux.zip"
-    YTDLP_BIN="yt-dlp_linux"
+    YTDLP_ASSET="yt-dlp_linux"
     FF_ASSET="ffmpeg-master-latest-linux64-gpl.tar.xz"
     QJS_ASSET="qjs-linux-x86_64"
     ;;
@@ -52,13 +51,12 @@ case "$RAW_ARCH" in
     DESKTOP_ARCH="arm64"
     HEADLESS_ARCH="arm64"
     GO_ARCH="arm64"
-    YTDLP_ASSET="yt-dlp_linux_aarch64.zip"
-    YTDLP_BIN="yt-dlp_linux_aarch64"
+    YTDLP_ASSET="yt-dlp_linux_aarch64"
     FF_ASSET="ffmpeg-master-latest-linuxarm64-gpl.tar.xz"
     QJS_ASSET="qjs-linux-aarch64"
     ;;
   *)
-    echo "不支持的 Linux 架构：$RAW_ARCH（仅支持 x86_64 / arm64）" >&2
+    echo "不支持的 Linux 架构：${RAW_ARCH}（仅支持 x86_64 / arm64）" >&2
     exit 1
     ;;
 esac
@@ -87,17 +85,10 @@ fi
 chmod +x pan/bin/sift-engine
 
 if [ ! -x "pan/bin/yt-dlp/yt-dlp" ]; then
-  echo "正在下载官方独立版 ${YTDLP_ASSET}..."
-  TMPZ="$(mktemp -d)"
-  curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YTDLP_ASSET}" -o "$TMPZ/ytdlp.zip"
-  unzip -q "$TMPZ/ytdlp.zip" -d "$TMPZ/out"
+  echo "正在下载官方独立单文件版 ${YTDLP_ASSET}（避免 _internal/*.so 与 AppImage linuxdeploy 冲突）..."
   rm -rf pan/bin/yt-dlp
   mkdir -p pan/bin/yt-dlp
-  cp -a "$TMPZ/out/"* pan/bin/yt-dlp/
-  if [ -f "pan/bin/yt-dlp/${YTDLP_BIN}" ] && [ ! -f "pan/bin/yt-dlp/yt-dlp" ]; then
-    mv "pan/bin/yt-dlp/${YTDLP_BIN}" "pan/bin/yt-dlp/yt-dlp"
-  fi
-  rm -rf "$TMPZ"
+  curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/${YTDLP_ASSET}" -o "pan/bin/yt-dlp/yt-dlp"
   chmod +x pan/bin/yt-dlp/yt-dlp
 fi
 
@@ -184,7 +175,7 @@ if [ "$MODE" = "desktop" ] || [ "$MODE" = "all" ]; then
   export NO_STRIP=true
   export APPIMAGE_EXTRACT_AND_RUN=1
   pushd desktop >/dev/null
-  npx tauri build --bundles deb,appimage --config src-tauri/tauri.linux.conf.json
+  npx tauri build --verbose --bundles deb,appimage --config src-tauri/tauri.linux.conf.json
   popd >/dev/null
 
   DEB_SRC="$(find desktop/src-tauri/target/release/bundle/deb -maxdepth 1 -type f -name '*.deb' | head -n 1)"
