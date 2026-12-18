@@ -1,11 +1,17 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"pandl/internal/config"
+	"pandl/internal/core"
+	"pandl/internal/sift"
 )
 
 func TestRemoteCapabilitiesRPC(t *testing.T) {
@@ -61,4 +67,92 @@ func TestRemoteCapabilitiesRPC(t *testing.T) {
 		!r.IsolateParseEvents || !r.SubtitleStatus {
 		t.Fatalf("unexpected capabilities payload: %+v", body)
 	}
+}
+
+func TestSettingsSaveSyncsSpeedLimitAcrossEngines(t *testing.T) {
+	dir := t.TempDir()
+	panDir := filepath.Join(dir, "pan")
+	dlDir := filepath.Join(dir, "downloads")
+	settings := sift.LoadSettings(dir)
+	secrets := sift.NewSecretStore(dir)
+	thumbs := sift.NewThumbCache(dir)
+	hist, err := sift.OpenHistory(dir, thumbs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hist.Close()
+
+	prot, err := secrets.PanProtector()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := newEventHub(nil, true)
+	defer hub.closeAll()
+	bridge := newBridge(hub)
+	defer bridge.close()
+
+	media := sift.NewMediaEngine(dir, settings, secrets, hist, thumbs, nil, nil, nil, func(string, any) {})
+	defer media.Shutdown()
+
+	panCore, err := core.New(core.Options{
+		Interactive: false,
+		DataDir:     panDir,
+		Defaults:    config.Defaults(dlDir),
+		Events:      bridge,
+		Protector:   prot,
+		AppVersion:  engineVersion,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer panCore.Close()
+
+	srv := &server{
+		dataDir:    dir,
+		panDataDir: panDir,
+		appVersion: engineVersion,
+		settings:   settings,
+		secrets:    secrets,
+		thumbs:     thumbs,
+		hist:       hist,
+		media:      media,
+		pan:        panCore,
+		hub:        hub,
+	}
+
+	// Update speed_limit_kbps to 5120 (5 MB/s) via settingsSave RPC
+	res, err := srv.dispatch(context.Background(), "settingsSave", json.RawMessage(`{"settings":{"speed_limit_kbps":5120,"download_dir":`+strconvQuote(dlDir)+`}}`))
+	if err != nil {
+		t.Fatalf("settingsSave(5120): %v", err)
+	}
+	gotSettings, ok := res.(sift.Settings)
+	if !ok || gotSettings.SpeedLimitKBPS != 5120 {
+		t.Fatalf("expected updated speed_limit_kbps=5120, got %#v", res)
+	}
+	if media.SpeedLimitBytesPerSec() != 5120*1024 {
+		t.Fatalf("expected media limiter=5242880 B/s, got %d", media.SpeedLimitBytesPerSec())
+	}
+	if panCore.Queue.Settings().SpeedLimitKB != 5120 {
+		t.Fatalf("expected pan queue SpeedLimitKB=5120, got %d", panCore.Queue.Settings().SpeedLimitKB)
+	}
+
+	// Reset back to unlimited (0)
+	res2, err := srv.dispatch(context.Background(), "settingsSave", json.RawMessage(`{"settings":{"speed_limit_kbps":0}}`))
+	if err != nil {
+		t.Fatalf("settingsSave(0): %v", err)
+	}
+	if got2, ok := res2.(sift.Settings); !ok || got2.SpeedLimitKBPS != 0 {
+		t.Fatalf("expected speed_limit_kbps=0, got %#v", res2)
+	}
+	if media.SpeedLimitBytesPerSec() != 0 {
+		t.Fatalf("expected media limiter=0, got %d", media.SpeedLimitBytesPerSec())
+	}
+	if panCore.Queue.Settings().SpeedLimitKB != 0 {
+		t.Fatalf("expected pan queue SpeedLimitKB=0, got %d", panCore.Queue.Settings().SpeedLimitKB)
+	}
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

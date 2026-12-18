@@ -140,6 +140,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   max_concurrent: 3,
   fragment_threads: 4,
   connections: 8,
+  speed_limit_kbps: 0,
   filename_template: 'title_quality',
   codec_preference: 'compat',
   proxy: '',

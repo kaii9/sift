@@ -8,6 +8,7 @@ import {
   Cpu,
   Download,
   FolderOpen,
+  Gauge,
   Globe,
   KeyRound,
   Languages,
@@ -120,6 +121,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [installingCloudflared, setInstallingCloudflared] = useState(false);
   const [remotePortDraft, setRemotePortDraft] = useState(String(settings.remote_port || 8787));
   const [showRemoteToken, setShowRemoteToken] = useState(false);
+  const [speedLimitDraft, setSpeedLimitDraft] = useState(() =>
+    settings.speed_limit_kbps > 0 ? String(Number((settings.speed_limit_kbps / 1024).toFixed(2))) : '',
+  );
+
+  useEffect(() => {
+    setSpeedLimitDraft(
+      settings.speed_limit_kbps > 0 ? String(Number((settings.speed_limit_kbps / 1024).toFixed(2))) : '',
+    );
+  }, [settings.speed_limit_kbps]);
+
+  const commitSpeedLimitDraft = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      if (settings.speed_limit_kbps !== 0) onUpdateSettings({ speed_limit_kbps: 0 });
+      setSpeedLimitDraft('');
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      if (settings.speed_limit_kbps !== 0) onUpdateSettings({ speed_limit_kbps: 0 });
+      setSpeedLimitDraft('');
+      return;
+    }
+    const clampedMB = Math.min(1024, parsed);
+    const kbps = Math.max(64, Math.min(1048576, Math.round(clampedMB * 1024)));
+    onUpdateSettings({ speed_limit_kbps: kbps });
+    setSpeedLimitDraft(String(Number((kbps / 1024).toFixed(2))));
+  };
+
+  const formatSpeedLimitBadge = (kbps: number) => {
+    if (!kbps || kbps <= 0) return tr('不限速', 'Unlimited');
+    if (kbps >= 1024) {
+      const mb = kbps / 1024;
+      const text = Number.isInteger(mb) ? String(mb) : mb.toFixed(1).replace(/\.0$/, '');
+      return `≤ ${text} MB/s`;
+    }
+    return `≤ ${kbps} KB/s`;
+  };
 
   const loadRemoteStatus = () => {
     if (!isTauri()) return;
@@ -662,6 +701,93 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)', color: 'var(--text-primary)' }}
               />
             </div>
+          </div>
+
+          {/* Global Download Speed Limit */}
+          <div
+            className="space-y-2.5 rounded-2xl p-3.5"
+            style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border-subtle)' }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <Gauge className="h-3.5 w-3.5" style={{ color: settings.speed_limit_kbps > 0 ? 'var(--accent)' : 'var(--text-secondary)' }} />
+                <p className="text-[0.75rem] font-medium" style={{ color: 'var(--text-primary)' }}>
+                  {tr('全局下载限速', 'Download Speed Limit')}
+                </p>
+              </div>
+              <span
+                className="rounded-full px-2.5 py-0.5 text-[0.6875rem] font-medium tabular-nums"
+                style={{
+                  background: settings.speed_limit_kbps > 0 ? 'var(--accent-soft)' : 'var(--bg-surface-solid)',
+                  color: settings.speed_limit_kbps > 0 ? 'var(--accent)' : 'var(--text-muted)',
+                  border: `1px solid ${settings.speed_limit_kbps > 0 ? 'var(--accent)' : 'var(--border-subtle)'}`,
+                }}
+              >
+                {formatSpeedLimitBadge(settings.speed_limit_kbps)}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                { kbps: 0, zh: '不限速', en: 'Unlimited' },
+                { kbps: 2048, zh: '2 MB/s', en: '2 MB/s' },
+                { kbps: 5120, zh: '5 MB/s', en: '5 MB/s' },
+                { kbps: 10240, zh: '10 MB/s', en: '10 MB/s' },
+                { kbps: 20480, zh: '20 MB/s', en: '20 MB/s' },
+              ].map((preset) => {
+                const active = (settings.speed_limit_kbps || 0) === preset.kbps;
+                return (
+                  <button
+                    key={preset.kbps}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onUpdateSettings({ speed_limit_kbps: preset.kbps })}
+                    className="h-8 rounded-xl px-2.5 text-[0.75rem] font-medium tabular-nums transition-colors"
+                    style={{
+                      background: active ? 'var(--accent)' : 'var(--bg-surface-solid)',
+                      color: active ? '#ffffff' : 'var(--text-secondary)',
+                      border: `1px solid ${active ? 'var(--accent)' : 'var(--border-subtle)'}`,
+                    }}
+                  >
+                    {tr(preset.zh, preset.en)}
+                  </button>
+                );
+              })}
+              <div className="ml-auto flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={0}
+                  max={1024}
+                  step="0.5"
+                  inputMode="decimal"
+                  aria-label={tr('自定义限速 (MB/s)', 'Custom speed limit (MB/s)')}
+                  placeholder={tr('自定义', 'Custom')}
+                  value={speedLimitDraft}
+                  onChange={(e) => setSpeedLimitDraft(e.target.value)}
+                  onBlur={(e) => commitSpeedLimitDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitSpeedLimitDraft(e.currentTarget.value);
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  className="h-8 w-24 rounded-xl px-2.5 text-right text-[0.75rem] tabular-nums outline-none"
+                  style={{
+                    background: 'var(--bg-surface-solid)',
+                    border: '1px solid var(--border-subtle)',
+                    color: 'var(--text-primary)',
+                  }}
+                />
+                <span className="text-[0.71875rem] tabular-nums" style={{ color: 'var(--text-muted)' }}>
+                  MB/s
+                </span>
+              </div>
+            </div>
+            <p className="text-[0.6875rem] leading-snug" style={{ color: 'var(--text-muted)' }}>
+              {tr(
+                '网盘、直链与原生视频流即时热生效；视频站下载将在新任务生效（留空或填 0 表示不限速）',
+                'Applies live to cloud, direct & native streams; applies to new yt-dlp tasks (leave blank or 0 for unlimited)',
+              )}
+            </p>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1467,7 +1593,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="rounded-md px-1.5 py-0.5 text-[0.71875rem] font-medium tabular-nums"
                     style={{ background: 'var(--bg-surface-solid)', color: 'var(--text-secondary)' }}
                   >
-                    v{bootstrap?.appVersion || '2.7.0'}
+                    v{bootstrap?.appVersion || '2.8.0'}
                   </span>
                   {updateState?.checked && updateState.configured && !updateState.release && (
                     <span

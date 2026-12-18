@@ -4,6 +4,11 @@
 
 ## 核心能力
 
+- **稳健高速下载引擎（v2.8.0 性能优化）**
+  - **短时复用解析结果秒启下载**：解析成功后在内存短时缓存脱敏后的 yt-dlp 信息 JSON（3 分钟自动过期与退出清理，彻底剥离明文 Cookie），3 分钟内点击下载直接 `--load-info-json` 免二次网页解析；遇到链接失效 / 403 / 410、片段剪裁异常或重启恢复任务时自动无缝回退原链接重新解析。
+  - **常规下载提速与原生流多连接加速**：常规 yt-dlp 下载默认启用 `--http-chunk-size 10M`（规避 YouTube 单连接节流）及 `--retries 5 --fragment-retries 5`；小红书 / 抖音 / 快手 / X / 微博等原生直链视频在支持 `Accept-Ranges: bytes` 且体积超过 `8 MB` 时自动启用多连接分段下载与断点续传，小文件与不支持 Range 的流使用 `256 KB` 缓冲单流下载。
+  - **后处理全并发 & HTTP 连接池复用**：图文任务 6 并发下载原图并与 Chrome 网页长图截图并行执行；视频主轨合并后外挂字幕抓取与 B站弹幕 XML 转换并发执行；全站按代理共享复用 HTTP/2 连接池减少重复 TLS 握手。
+  - **统一全局下载限速**：在「设置 → 下载与媒体」提供一键限速预设（不限速 / 2 / 5 / 10 / 20 MB/s）与自定义 MB/s 输入，网盘、直链与原生视频流即时热生效，yt-dlp 任务自动透传 `--limit-rate`。
 - **主流平台视频与图文全覆盖**
   - **视频 / 直播录像**：B站（含 UP 主主页 / 收藏夹 / 合集 / 4K / 杜比 / 弹幕 / 外挂与 AI 字幕）、YouTube（外挂字幕自动避开 429 限流）、X (Twitter)、TikTok、抖音、快手、小红书、Instagram、微博、Reddit、Vimeo、Twitch、Facebook 等上千站点；支持多音轨选择与原生流 / yt-dlp 双模式片段剪裁（帧级精确重编码 vs 无损直切，片段字幕自动时间轴对齐）。
   - **图文帖子归档（默认 Markdown + 网页截图）**：支持小红书、抖音、快手、TikTok Photo Mode、X、微博、Instagram、Reddit 等图文/多图贴，自动保存原尺寸原图、Live Photo 实况视频、完整正文 Markdown 与原网页长图截图。
@@ -126,7 +131,7 @@
 
 ## 发布与自定义配置
 
-1. **全平台自动发布**：推送 `v*` 标签（如 `git tag v2.7.0 && git push origin v2.7.0`）或在 GitHub Actions 手动触发 `Release` 工作流，即可自动并行构建 12 份全平台产物及 `SHA256SUMS.txt` 并发布至 GitHub Releases。
+1. **全平台自动发布**：推送 `v*` 标签（如 `git tag v2.8.0 && git push origin v2.8.0`）或在 GitHub Actions 手动触发 `Release` 工作流，即可自动并行构建 12 份全平台产物及 `SHA256SUMS.txt` 并发布至 GitHub Releases。
 2. **官方版本更新检查**：已在 [pan/internal/sift/update.go](pan/internal/sift/update.go) 默认配置官方仓库 `kaii9/sift`（支持 macOS / Windows / Linux 双架构匹配，也可通过环境变量 `SIFT_UPDATE_REPO="owner/repo"` 覆盖）。
 3. **Telegram 内置 API 凭据**：默认引导用户在账号中心填写自己的 `api_id` / `api_hash`；如需打包内置，请参考 [pan/internal/provider/telegram/builtin/README.md](pan/internal/provider/telegram/builtin/README.md)。
 

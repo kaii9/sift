@@ -14,7 +14,7 @@ if ([string]::IsNullOrWhiteSpace($Arch)) {
 }
 
 $verLine = Select-String -Path "pan\internal\sift\settings.go" -Pattern 'AppVersion\s*=\s*"([^"]+)"' | Select-Object -First 1
-$ver = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { "2.7.0" }
+$ver = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { "2.8.0" }
 
 if ($Arch -eq "arm64") {
     $goArch = "arm64"

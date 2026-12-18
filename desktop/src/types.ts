@@ -7,6 +7,7 @@ export interface AppSettings {
   max_concurrent: number;
   fragment_threads: number;
   connections: number;
+  speed_limit_kbps: number;
   filename_template: string;
   codec_preference: string;
   proxy: string;

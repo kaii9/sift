@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"pandl/internal/engine"
 	"pandl/internal/fsutil"
 )
 
@@ -160,6 +161,7 @@ type MediaTask struct {
 	Warnings        []string  `json:"warnings,omitempty"`
 
 	// Internal execution fields
+	videoID        string
 	vkey           string
 	option         QualityOption
 	precise        bool
@@ -206,6 +208,18 @@ var platformNameMap = map[string]string{
 	"Facebook": "Facebook", "Reddit": "Reddit", "Twitch": "Twitch", "Generic": "网页",
 }
 
+const (
+	infoCacheTTL        = 3 * time.Minute
+	infoCacheMaxEntries = 64
+	infoCacheMaxBytes   = 16 << 20
+)
+
+type cachedInfoJSON struct {
+	raw       []byte
+	proxy     string
+	createdAt time.Time
+}
+
 // MediaEngine orchestrates yt-dlp parsing, quality selection, concurrent video downloads, and collections.
 type MediaEngine struct {
 	dataDir  string
@@ -221,6 +235,7 @@ type MediaEngine struct {
 	mu          sync.RWMutex
 	seq         atomic.Int64
 	videos      map[string]*ParsedVideo
+	infoCache   map[string]cachedInfoJSON
 	collections map[string]*ParsedCollection
 	tasks       map[int64]*MediaTask
 	taskOrder   []int64
@@ -230,10 +245,16 @@ type MediaEngine struct {
 	baseCtx      context.Context
 	stopBase     context.CancelFunc
 	limiter      *DynamicLimiter
+	rateLimiter  *engine.RateLimiter
 	parseSem     chan struct{}
 	ytdlpVer     string
 	ffmpegVer    string
 	ffmpegFinder func() string
+	ytdlpFinder  func() string
+	nowFn        func() time.Time
+	screenshotFn func(ctx context.Context, targetURL, destPath string, cookies []NetscapeCookie) error
+	subtitleFn   func(ctx context.Context, t *MediaTask, s Settings, finalPath, ytdlp, ffDir, ckFile, effProxy string, rt JSRuntimeInfo) subtitleDownloadResult
+	danmakuFn    func(ctx context.Context, pageURL string, cid int64, videoPath, proxyStr string) (string, error)
 }
 
 func (m *MediaEngine) findFFmpeg() string {
@@ -241,6 +262,20 @@ func (m *MediaEngine) findFFmpeg() string {
 		return m.ffmpegFinder()
 	}
 	return FindBinary("ffmpeg")
+}
+
+func (m *MediaEngine) findYtdlp() string {
+	if m.ytdlpFinder != nil {
+		return m.ytdlpFinder()
+	}
+	return FindBinary("yt-dlp")
+}
+
+func (m *MediaEngine) now() time.Time {
+	if m.nowFn != nil {
+		return m.nowFn()
+	}
+	return time.Now()
 }
 
 func NewMediaEngine(
@@ -256,8 +291,11 @@ func NewMediaEngine(
 ) *MediaEngine {
 	ctx, cancel := context.WithCancel(context.Background())
 	initLimit := 3
+	initSpeedKBPS := 0
 	if settings != nil {
-		initLimit = settings.Get().MaxConcurrent
+		cur := settings.Get()
+		initLimit = cur.MaxConcurrent
+		initSpeedKBPS = cur.SpeedLimitKBPS
 	}
 	me := &MediaEngine{
 		dataDir:     dataDir,
@@ -270,11 +308,13 @@ func NewMediaEngine(
 		gdrive:      gdrive,
 		emit:        emit,
 		videos:      map[string]*ParsedVideo{},
+		infoCache:   map[string]cachedInfoJSON{},
 		collections: map[string]*ParsedCollection{},
 		tasks:       map[int64]*MediaTask{},
 		baseCtx:     ctx,
 		stopBase:    cancel,
 		limiter:     NewDynamicLimiter(initLimit),
+		rateLimiter: engine.NewRateLimiter(int64(max(0, initSpeedKBPS)) * 1024),
 		parseSem:    make(chan struct{}, 4),
 	}
 	go me.detectYtdlpVersion()
@@ -288,15 +328,167 @@ func (m *MediaEngine) SetMaxConcurrent(n int) {
 	}
 }
 
+func (m *MediaEngine) SetSpeedLimitKBPS(kbps int) {
+	if kbps < 0 {
+		kbps = 0
+	}
+	if m.rateLimiter != nil {
+		m.rateLimiter.SetRate(int64(kbps) * 1024)
+	}
+}
+
+func (m *MediaEngine) SpeedLimitBytesPerSec() int64 {
+	if m.rateLimiter == nil {
+		return 0
+	}
+	return m.rateLimiter.Rate()
+}
+
 func (m *MediaEngine) Shutdown() {
 	m.mu.Lock()
 	m.closing = true
+	m.infoCache = nil
 	stopBase := m.stopBase
 	m.mu.Unlock()
 	if stopBase != nil {
 		stopBase()
 	}
 	m.workers.Wait()
+}
+
+// sanitizeInfoJSON strips any plaintext cookies or Cookie headers from raw yt-dlp info JSON
+// so cached metadata never persists sensitive session credentials in memory or temp files.
+func sanitizeInfoJSON(raw []byte) ([]byte, bool) {
+	if len(raw) == 0 || len(raw) > infoCacheMaxBytes {
+		return nil, false
+	}
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil, false
+	}
+	if _, ok := root.(map[string]any); !ok {
+		return nil, false
+	}
+	stripCookiesFromJSONValue(root)
+	clean, err := json.Marshal(root)
+	if err != nil || len(clean) == 0 || len(clean) > infoCacheMaxBytes {
+		return nil, false
+	}
+	return clean, true
+}
+
+func stripCookiesFromJSONValue(v any) {
+	switch node := v.(type) {
+	case map[string]any:
+		for k, val := range node {
+			kl := strings.ToLower(strings.TrimSpace(k))
+			if kl == "cookie" || kl == "cookies" || kl == "set-cookie" {
+				delete(node, k)
+				continue
+			}
+			stripCookiesFromJSONValue(val)
+		}
+	case []any:
+		for _, elem := range node {
+			stripCookiesFromJSONValue(elem)
+		}
+	}
+}
+
+func (m *MediaEngine) pruneInfoCacheLocked(now time.Time) {
+	for id, entry := range m.infoCache {
+		if now.Sub(entry.createdAt) >= infoCacheTTL {
+			delete(m.infoCache, id)
+		}
+	}
+}
+
+func (m *MediaEngine) storeInfoJSON(videoID, effProxy string, raw []byte) {
+	if videoID == "" {
+		return
+	}
+	clean, ok := sanitizeInfoJSON(raw)
+	if !ok {
+		return
+	}
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closing {
+		return
+	}
+	if m.infoCache == nil {
+		m.infoCache = map[string]cachedInfoJSON{}
+	}
+	m.pruneInfoCacheLocked(now)
+	if len(m.infoCache) >= infoCacheMaxEntries {
+		var oldestID string
+		var oldestTime time.Time
+		for id, entry := range m.infoCache {
+			if oldestID == "" || entry.createdAt.Before(oldestTime) {
+				oldestID = id
+				oldestTime = entry.createdAt
+			}
+		}
+		if oldestID != "" {
+			delete(m.infoCache, oldestID)
+		}
+	}
+	m.infoCache[videoID] = cachedInfoJSON{
+		raw:       clean,
+		proxy:     effProxy,
+		createdAt: now,
+	}
+}
+
+func (m *MediaEngine) getInfoJSON(videoID, effProxy string) ([]byte, bool) {
+	if videoID == "" {
+		return nil, false
+	}
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.infoCache) == 0 {
+		return nil, false
+	}
+	m.pruneInfoCacheLocked(now)
+	entry, ok := m.infoCache[videoID]
+	if !ok || now.Sub(entry.createdAt) >= infoCacheTTL {
+		delete(m.infoCache, videoID)
+		return nil, false
+	}
+	if entry.proxy != effProxy || len(entry.raw) == 0 {
+		return nil, false
+	}
+	return entry.raw, true
+}
+
+func (m *MediaEngine) invalidateInfoJSON(videoID string) {
+	if videoID == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.infoCache, videoID)
+	m.mu.Unlock()
+}
+
+func writeInfoJSONTemp(raw []byte) (string, func(), error) {
+	f, err := os.CreateTemp("", "sift-info-*.json")
+	if err != nil {
+		return "", func() {}, err
+	}
+	path := f.Name()
+	_ = f.Chmod(0o600)
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", func() {}, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", func() {}, err
+	}
+	return path, func() { _ = os.Remove(path) }, nil
 }
 
 func (m *MediaEngine) detectYtdlpVersion() {
@@ -476,7 +668,7 @@ func (m *MediaEngine) parseOne(jobID, rawURL string, opts ParseOptions) {
 		}
 	}
 
-	ytdlp := FindBinary("yt-dlp")
+	ytdlp := m.findYtdlp()
 	if ytdlp == "" {
 		// Still attempt post-yt-dlp native fallback for social posts
 		if extra == nil {
@@ -648,6 +840,9 @@ func (m *MediaEngine) parseOne(jobID, rawURL string, opts ParseOptions) {
 	}
 
 	video := m.buildParsedVideo(rawURL, &info, s, extra)
+	if !opts.ReadOnly {
+		m.storeInfoJSON(video.VideoID, effProxy, trimmedOut)
+	}
 	m.publishParsedVideo(jobID, rawURL, video, s.Proxy, opts)
 }
 
@@ -1371,6 +1566,7 @@ func (m *MediaEngine) AddDownload(req DownloadRequest) (*MediaTask, error) {
 		Section:         section,
 		Extras:          []string{},
 		ClientRequestID: clientReqID,
+		videoID:         video.VideoID,
 		vkey:            video.VKey,
 		option:          opt,
 		precise:         req.Precise,
@@ -1881,6 +2077,8 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 	}
 	if t.nativeOutput != nil && t.nativeOutput.finalizedIn(t.PackageDir) {
 		_ = os.Remove(t.nativeOutput.Path + ".src.part")
+		_ = os.Remove(t.nativeOutput.Path + ".part.state.json")
+		_ = os.Remove(t.nativeOutput.Path + ".src.part.state.json")
 		m.finishMediaTask(t, t.nativeOutput.Path, t.nativeOutput.Size, t.Kind, 0, s)
 		return
 	}
@@ -1924,7 +2122,7 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 	m.mu.Unlock()
 	m.emitTask(t, true)
 
-	ytdlp := FindBinary("yt-dlp")
+	ytdlp := m.findYtdlp()
 	if ytdlp == "" {
 		m.failTask(t, "未找到 yt-dlp 工具", "")
 		return
@@ -1934,6 +2132,261 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 	defer cleanupCk()
 
 	outtmpl := filepath.Join(t.OutDir, buildOutTemplate(s.FilenameTemplate, t.Quality))
+	ffDir := ""
+	if ff := m.findFFmpeg(); ff != "" {
+		ffDir = filepath.Dir(ff)
+	}
+	effProxy := firstNonEmpty(s.Proxy, SystemProxy())
+	rt := FindJSRuntime()
+
+	var infoFile string
+	var cleanupInfo func()
+	if !t.revived {
+		if rawInfo, ok := m.getInfoJSON(t.videoID, effProxy); ok {
+			if path, cleanup, werr := writeInfoJSONTemp(rawInfo); werr == nil {
+				infoFile = path
+				cleanupInfo = cleanup
+			}
+		}
+	}
+
+	finalPath, rawErr, waitErr := m.execYtdlpDownload(ctx, t, s, ytdlp, outtmpl, ffDir, ckFile, effProxy, rt, infoFile)
+	if cleanupInfo != nil {
+		cleanupInfo()
+		cleanupInfo = nil
+	}
+
+	// Safe fallback: if --load-info-json fails (expired direct URL, 403/410, section clip quirk, etc.),
+	// invalidate the short-lived cache and seamlessly retry using the original URL.
+	if infoFile != "" && waitErr != nil && ctx.Err() == nil && !m.checkTaskStopped(t) {
+		m.invalidateInfoJSON(t.videoID)
+		m.mu.Lock()
+		t.Status = "running"
+		t.StatusText = statusTextMap["running"]
+		t.Speed = 0
+		t.ETA = nil
+		t.Stage = "解析缓存已过期，正在重新解析下载…"
+		t.Rev++
+		m.mu.Unlock()
+		m.emitTask(t, true)
+		finalPath, rawErr, waitErr = m.execYtdlpDownload(ctx, t, s, ytdlp, outtmpl, ffDir, ckFile, effProxy, rt, "")
+	}
+
+	m.mu.Lock()
+	if finalPath != "" {
+		t.OwnedFiles = append(t.OwnedFiles, finalPath)
+	}
+	if t.SaveCover {
+		for _, ext := range []string{"jpg", "jpeg", "webp", "png", "avif"} {
+			path := filepath.Join(t.PackageDir, "Cover."+ext)
+			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+				t.OwnedFiles = append(t.OwnedFiles, path)
+			}
+		}
+	}
+	t.Rev++
+	m.mu.Unlock()
+
+	if m.checkTaskStopped(t) {
+		return
+	}
+	if waitErr != nil {
+		if rawErr == "" {
+			rawErr = waitErr.Error()
+		}
+		msg, needsLogin, _, _ := classifyYtdlpError(rawErr, t.URL, false)
+		m.mu.Lock()
+		t.NeedsLogin = needsLogin
+		t.Rev++
+		m.mu.Unlock()
+		m.failTask(t, msg, rawErr)
+		return
+	}
+
+	// Run optional best-effort subtitle fetch and Bilibili XML->ASS danmaku export concurrently
+	// after main video merging finishes; optional FFmpeg burn-in runs afterwards so finalPath stays stable
+	// during subtitle clip timeline alignment.
+	wantSubs := t.SaveSubs && finalPath != ""
+	wantDanmaku := t.SaveDanmaku && (t.Platform == "B站" || t.Platform == "B站番剧") && finalPath != "" && (m.danmakuFn != nil || m.bili != nil)
+	var (
+		subRes  subtitleDownloadResult
+		assPath string
+	)
+	if wantSubs || wantDanmaku {
+		stage := "正在获取字幕…"
+		if wantSubs && wantDanmaku {
+			stage = "正在并行获取字幕与弹幕…"
+		} else if wantDanmaku {
+			stage = "正在获取弹幕…"
+		}
+		m.mu.Lock()
+		t.Status = "merging"
+		t.StatusText = statusTextMap["merging"]
+		t.Stage = stage
+		t.Rev++
+		m.mu.Unlock()
+		m.emitTask(t, true)
+
+		var postWg sync.WaitGroup
+		if wantSubs {
+			postWg.Add(1)
+			go func() {
+				defer postWg.Done()
+				if m.subtitleFn != nil {
+					subRes = m.subtitleFn(ctx, t, s, finalPath, ytdlp, ffDir, ckFile, effProxy, rt)
+				} else {
+					subRes = m.downloadSubtitlesBestEffort(ctx, t, s, finalPath, ytdlp, ffDir, ckFile, effProxy, rt)
+				}
+			}()
+		}
+		if wantDanmaku {
+			postWg.Add(1)
+			go func() {
+				defer postWg.Done()
+				var err error
+				if m.danmakuFn != nil {
+					assPath, err = m.danmakuFn(ctx, t.URL, t.biliCID, finalPath, s.Proxy)
+				} else {
+					assPath, err = m.bili.SaveDanmakuASS(ctx, t.URL, t.biliCID, finalPath, s.Proxy)
+				}
+				if err != nil {
+					assPath = ""
+				}
+			}()
+		}
+		postWg.Wait()
+	}
+
+	if wantSubs {
+		var subStatus string
+		var subWarn string
+		switch {
+		case len(subRes.Saved) > 0:
+			subStatus = "saved"
+			if len(subRes.Failed) > 0 {
+				subWarn = fmt.Sprintf("部分片段字幕时间轴对齐失败（已丢弃 %d 个未对齐字幕文件）：%s", len(subRes.Failed), strings.Join(subRes.Failed, "；"))
+			}
+		case len(subRes.Failed) > 0:
+			subStatus = "align_failed"
+			subWarn = fmt.Sprintf("片段字幕时间轴对齐失败（已丢弃 %d 个未对齐字幕文件，完整保留视频本体）：%s", len(subRes.Failed), strings.Join(subRes.Failed, "；"))
+		case subRes.NeedsLogin:
+			subStatus = "needs_login"
+			subWarn = "外挂字幕需登录账号后获取，请在右上角「账号中心」登录后重试（视频本体已完整保留）"
+			if t.Platform == "B站" || t.Platform == "B站番剧" {
+				subWarn = "B站外挂/AI 字幕需登录 B站账号后获取，请在右上角「账号中心」扫码登录后重试（视频本体已完整保留）"
+			}
+		case subRes.RateLimited:
+			subStatus = "rate_limited"
+			subWarn = "字幕抓取触发平台限流 (429)，已跳过字幕并完整保留视频本体；如需 YouTube 字幕建议在账号中心登录或切换代理节点"
+		case subRes.EmptyInClip > 0:
+			subStatus = "empty_in_clip"
+			subWarn = "所选片段时间范围内没有匹配的字幕条目，已完整保留视频本体"
+		default:
+			subStatus = "none"
+		}
+
+		m.mu.Lock()
+		if len(subRes.Saved) > 0 {
+			t.Extras = append(t.Extras, subRes.Saved...)
+		}
+		t.SubtitleStatus = subStatus
+		if subWarn != "" {
+			t.Warnings = append(t.Warnings, subWarn)
+		}
+		t.Rev++
+		m.mu.Unlock()
+
+		if subWarn != "" {
+			level := "warn"
+			if subStatus == "empty_in_clip" {
+				level = "info"
+			}
+			m.emit("log", map[string]any{
+				"level":   level,
+				"message": subWarn,
+			})
+		}
+	}
+
+	if wantDanmaku && assPath != "" {
+		m.mu.Lock()
+		t.Extras = append(t.Extras, assPath)
+		t.Rev++
+		m.mu.Unlock()
+
+		if s.BurnDanmaku && t.Kind == "video" {
+			m.mu.Lock()
+			t.Status = "merging"
+			t.StatusText = statusTextMap["merging"]
+			t.Speed = 0
+			t.ETA = nil
+			t.Stage = "正在烧录弹幕…"
+			t.Rev++
+			m.mu.Unlock()
+			m.emitTask(t, true)
+
+			burnedPath, burnErr := BurnDanmakuVideo(
+				ctx,
+				finalPath,
+				assPath,
+				BurnDanmakuOptions{
+					FPS:          s.DanmakuFPS,
+					Allow4K60:    s.Danmaku4K60,
+					KeepOriginal: s.KeepOriginal,
+				},
+				func(pct int) {
+					m.mu.Lock()
+					t.Stage = fmt.Sprintf("正在烧录弹幕 (%d%%)…", pct)
+					t.Rev++
+					m.mu.Unlock()
+					m.emitTask(t, false)
+				},
+			)
+			if burnErr == nil && burnedPath != "" {
+				m.mu.Lock()
+				t.BurnedPath = burnedPath
+				if s.KeepOriginal {
+					t.Extras = append(t.Extras, burnedPath)
+				}
+				t.Rev++
+				m.mu.Unlock()
+				if !s.KeepOriginal {
+					_ = os.Remove(finalPath)
+					finalPath = burnedPath
+				}
+			} else if burnErr != nil && ctx.Err() == nil {
+				m.emit("log", map[string]any{
+					"level":   "warn",
+					"message": "弹幕烧录压制失败，已保留原视频与 .ass 外挂弹幕：" + burnErr.Error(),
+				})
+			}
+		}
+	}
+
+	var fsize int64
+	if finalPath != "" {
+		if st, err := os.Stat(finalPath); err == nil {
+			fsize = st.Size()
+		}
+	}
+
+	if m.checkTaskStopped(t) {
+		return
+	}
+	ctype := "video"
+	if t.Kind == "audio" {
+		ctype = "audio"
+	}
+	m.finishMediaTask(t, finalPath, fsize, ctype, 0, s)
+}
+
+func buildYtdlpDownloadArgs(
+	t *MediaTask,
+	s Settings,
+	outtmpl, ffDir, ckFile, effProxy string,
+	rt JSRuntimeInfo,
+	infoFile string,
+) []string {
 	args := []string{
 		"-f", t.option.Format,
 		"-o", outtmpl,
@@ -1942,14 +2395,22 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 		"--progress",
 		"--progress-delta", "0.2",
 		"--no-warnings",
+		"--retries", "5",
+		"--fragment-retries", "5",
 		"--concurrent-fragments", strconv.Itoa(max(1, s.FragmentThreads)),
+	}
+	if len(t.Section) == 0 {
+		args = append(args, "--http-chunk-size", "10M")
+	}
+	if s.SpeedLimitKBPS > 0 {
+		args = append(args, "--limit-rate", fmt.Sprintf("%dK", s.SpeedLimitKBPS))
+	}
+	args = append(args,
 		"--progress-template", "download:SIFTPROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(progress.status)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(info.vcodec)s|%(info.acodec)s",
 		"--progress-template", "postprocess:SIFTPOST|%(progress.postprocessor)s|%(progress.status)s",
 		"--print", "after_move:SIFTPATH|%(filepath)s",
-	}
-	ffDir := ""
-	if ff := FindBinary("ffmpeg"); ff != "" {
-		ffDir = filepath.Dir(ff)
+	)
+	if ffDir != "" {
 		args = append(args, "--ffmpeg-location", ffDir)
 	}
 	if t.option.Convert == "mp3" {
@@ -1957,7 +2418,6 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 	} else if t.option.Kind == "video" {
 		args = append(args, "--merge-output-format", "mp4")
 	}
-	effProxy := firstNonEmpty(s.Proxy, SystemProxy())
 	if effProxy != "" {
 		args = append(args, "--proxy", effProxy)
 	}
@@ -1968,7 +2428,6 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 	} else if s.CookieMode == "browser" && s.CookieBrowser != "" {
 		args = append(args, "--cookies-from-browser", s.CookieBrowser)
 	}
-	rt := FindJSRuntime()
 	if rt.Flag != "" {
 		args = append(args, "--no-js-runtimes", "--js-runtimes", rt.Flag)
 	}
@@ -1991,27 +2450,48 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 	} else if t.overwrite {
 		args = append(args, "--force-overwrites")
 	}
-	for k, v := range t.extraHeaders {
-		if k != "" && v != "" && !strings.EqualFold(k, "cookie") {
-			args = append(args, "--add-header", k+":"+v)
+	if len(t.extraHeaders) > 0 {
+		keys := make([]string, 0, len(t.extraHeaders))
+		for k := range t.extraHeaders {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := t.extraHeaders[k]
+			if k != "" && v != "" && !strings.EqualFold(k, "cookie") {
+				args = append(args, "--add-header", k+":"+v)
+			}
 		}
 	}
-	args = append(args, t.URL)
+	if infoFile != "" {
+		args = append(args, "--load-info-json", infoFile)
+	} else {
+		args = append(args, t.URL)
+	}
+	return args
+}
 
+func (m *MediaEngine) execYtdlpDownload(
+	ctx context.Context,
+	t *MediaTask,
+	s Settings,
+	ytdlp, outtmpl, ffDir, ckFile, effProxy string,
+	rt JSRuntimeInfo,
+	infoFile string,
+) (string, string, error) {
+	args := buildYtdlpDownloadArgs(t, s, outtmpl, ffDir, ckFile, effProxy, rt, infoFile)
 	cmd := exec.CommandContext(ctx, ytdlp, args...)
 	cmd.WaitDelay = time.Second
 	cmd.Env = buildToolEnv(ffDir, effProxy)
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		m.failTask(t, err.Error(), err.Error())
-		return
+		return "", err.Error(), err
 	}
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = &stderrBuf
 
 	if err := cmd.Start(); err != nil {
-		m.failTask(t, "启动下载失败："+err.Error(), err.Error())
-		return
+		return "", err.Error(), fmt.Errorf("启动下载失败：%w", err)
 	}
 
 	stopReading := context.AfterFunc(ctx, func() { _ = stdoutPipe.Close() })
@@ -2093,172 +2573,7 @@ func (m *MediaEngine) runTask(ctx context.Context, t *MediaTask) {
 	}
 
 	waitErr := cmd.Wait()
-	m.mu.Lock()
-	if finalPath != "" {
-		t.OwnedFiles = append(t.OwnedFiles, finalPath)
-	}
-	if t.SaveCover {
-		for _, ext := range []string{"jpg", "jpeg", "webp", "png", "avif"} {
-			path := filepath.Join(t.PackageDir, "Cover."+ext)
-			if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
-				t.OwnedFiles = append(t.OwnedFiles, path)
-			}
-		}
-	}
-	t.Rev++
-	m.mu.Unlock()
-
-	if m.checkTaskStopped(t) {
-		return
-	}
-	if waitErr != nil {
-		rawErr := strings.TrimSpace(stderrBuf.String())
-		if rawErr == "" {
-			rawErr = waitErr.Error()
-		}
-		msg, needsLogin, _, _ := classifyYtdlpError(rawErr, t.URL, false)
-		m.mu.Lock()
-		t.NeedsLogin = needsLogin
-		t.Rev++
-		m.mu.Unlock()
-		m.failTask(t, msg, rawErr)
-		return
-	}
-
-	// Optional best-effort subtitle download pass (isolated so subtitle 429 never fails the main video)
-	if t.SaveSubs && finalPath != "" {
-		m.mu.Lock()
-		t.Status = "merging"
-		t.StatusText = statusTextMap["merging"]
-		t.Stage = "正在获取字幕…"
-		t.Rev++
-		m.mu.Unlock()
-		m.emitTask(t, true)
-
-		subRes := m.downloadSubtitlesBestEffort(ctx, t, s, finalPath, ytdlp, ffDir, ckFile, effProxy, rt)
-		var subStatus string
-		var subWarn string
-		switch {
-		case len(subRes.Saved) > 0:
-			subStatus = "saved"
-			if len(subRes.Failed) > 0 {
-				subWarn = fmt.Sprintf("部分片段字幕时间轴对齐失败（已丢弃 %d 个未对齐字幕文件）：%s", len(subRes.Failed), strings.Join(subRes.Failed, "；"))
-			}
-		case len(subRes.Failed) > 0:
-			subStatus = "align_failed"
-			subWarn = fmt.Sprintf("片段字幕时间轴对齐失败（已丢弃 %d 个未对齐字幕文件，完整保留视频本体）：%s", len(subRes.Failed), strings.Join(subRes.Failed, "；"))
-		case subRes.NeedsLogin:
-			subStatus = "needs_login"
-			subWarn = "外挂字幕需登录账号后获取，请在右上角「账号中心」登录后重试（视频本体已完整保留）"
-			if t.Platform == "B站" || t.Platform == "B站番剧" {
-				subWarn = "B站外挂/AI 字幕需登录 B站账号后获取，请在右上角「账号中心」扫码登录后重试（视频本体已完整保留）"
-			}
-		case subRes.RateLimited:
-			subStatus = "rate_limited"
-			subWarn = "字幕抓取触发平台限流 (429)，已跳过字幕并完整保留视频本体；如需 YouTube 字幕建议在账号中心登录或切换代理节点"
-		case subRes.EmptyInClip > 0:
-			subStatus = "empty_in_clip"
-			subWarn = "所选片段时间范围内没有匹配的字幕条目，已完整保留视频本体"
-		default:
-			subStatus = "none"
-		}
-
-		m.mu.Lock()
-		if len(subRes.Saved) > 0 {
-			t.Extras = append(t.Extras, subRes.Saved...)
-		}
-		t.SubtitleStatus = subStatus
-		if subWarn != "" {
-			t.Warnings = append(t.Warnings, subWarn)
-		}
-		t.Rev++
-		m.mu.Unlock()
-
-		if subWarn != "" {
-			level := "warn"
-			if subStatus == "empty_in_clip" {
-				level = "info"
-			}
-			m.emit("log", map[string]any{
-				"level":   level,
-				"message": subWarn,
-			})
-		}
-	}
-
-	// Optional Bilibili XML -> ASS danmaku export (+ optional FFmpeg hard-sub burn-in)
-	if t.SaveDanmaku && (t.Platform == "B站" || t.Platform == "B站番剧") && finalPath != "" && m.bili != nil {
-		if assPath, err := m.bili.SaveDanmakuASS(ctx, t.URL, t.biliCID, finalPath, s.Proxy); err == nil && assPath != "" {
-			m.mu.Lock()
-			t.Extras = append(t.Extras, assPath)
-			t.Rev++
-			m.mu.Unlock()
-
-			if s.BurnDanmaku && t.Kind == "video" {
-				m.mu.Lock()
-				t.Status = "merging"
-				t.StatusText = statusTextMap["merging"]
-				t.Speed = 0
-				t.ETA = nil
-				t.Stage = "正在烧录弹幕…"
-				t.Rev++
-				m.mu.Unlock()
-				m.emitTask(t, true)
-
-				burnedPath, burnErr := BurnDanmakuVideo(
-					ctx,
-					finalPath,
-					assPath,
-					BurnDanmakuOptions{
-						FPS:          s.DanmakuFPS,
-						Allow4K60:    s.Danmaku4K60,
-						KeepOriginal: s.KeepOriginal,
-					},
-					func(pct int) {
-						m.mu.Lock()
-						t.Stage = fmt.Sprintf("正在烧录弹幕 (%d%%)…", pct)
-						t.Rev++
-						m.mu.Unlock()
-						m.emitTask(t, false)
-					},
-				)
-				if burnErr == nil && burnedPath != "" {
-					m.mu.Lock()
-					t.BurnedPath = burnedPath
-					if s.KeepOriginal {
-						t.Extras = append(t.Extras, burnedPath)
-					}
-					t.Rev++
-					m.mu.Unlock()
-					if !s.KeepOriginal {
-						_ = os.Remove(finalPath)
-						finalPath = burnedPath
-					}
-				} else if burnErr != nil && ctx.Err() == nil {
-					m.emit("log", map[string]any{
-						"level":   "warn",
-						"message": "弹幕烧录压制失败，已保留原视频与 .ass 外挂弹幕：" + burnErr.Error(),
-					})
-				}
-			}
-		}
-	}
-
-	var fsize int64
-	if finalPath != "" {
-		if st, err := os.Stat(finalPath); err == nil {
-			fsize = st.Size()
-		}
-	}
-
-	if m.checkTaskStopped(t) {
-		return
-	}
-	ctype := "video"
-	if t.Kind == "audio" {
-		ctype = "audio"
-	}
-	m.finishMediaTask(t, finalPath, fsize, ctype, 0, s)
+	return finalPath, strings.TrimSpace(stderrBuf.String()), waitErr
 }
 
 type subtitleDownloadResult struct {
@@ -2335,7 +2650,7 @@ func scanSubtitleFiles(dir, basePrefix string) []string {
 			continue
 		}
 		name := ent.Name()
-		if !strings.HasPrefix(name, basePrefix) {
+		if !strings.HasPrefix(name, basePrefix) || strings.EqualFold(name, basePrefix+"ass") {
 			continue
 		}
 		ext := strings.ToLower(filepath.Ext(name))

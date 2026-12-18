@@ -1,6 +1,6 @@
 [package]
 name = "sift"
-version = "2.7.0"
+version = "2.8.0"
 description = "Sift (析流) — Ultra-minimalist cross-platform media, cloud drive, Telegram & torrent downloader"
 authors = ["Sift"]
 edition = "2021"

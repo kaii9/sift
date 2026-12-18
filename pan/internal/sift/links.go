@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -351,19 +352,120 @@ func loadEnvCertPool() *x509.CertPool {
 	return extraCAPool
 }
 
-// NewHTTPClient creates an HTTP client that honors explicit proxyStr, OS system proxy, and standard CA env vars.
-func NewHTTPClient(proxyStr string, timeout time.Duration) *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	if p := NormalizeGoProxyURL(firstNonEmpty(proxyStr, SystemProxy())); p != "" {
-		if u, err := url.Parse(p); err == nil {
+var (
+	httpTransportMu sync.RWMutex
+	httpTransports  = map[string]*http.Transport{}
+	dlTransportMu   sync.RWMutex
+	dlTransports    = map[string]*http.Transport{}
+)
+
+const maxCachedTransports = 32
+
+func resolveEffectiveProxyKey(proxyStr string) string {
+	return NormalizeGoProxyURL(firstNonEmpty(proxyStr, SystemProxy()))
+}
+
+func sharedHTTPTransport(proxyKey string) *http.Transport {
+	httpTransportMu.RLock()
+	if tr, ok := httpTransports[proxyKey]; ok {
+		httpTransportMu.RUnlock()
+		return tr
+	}
+	httpTransportMu.RUnlock()
+
+	httpTransportMu.Lock()
+	defer httpTransportMu.Unlock()
+	if tr, ok := httpTransports[proxyKey]; ok {
+		return tr
+	}
+	if len(httpTransports) >= maxCachedTransports {
+		for _, old := range httpTransports {
+			old.CloseIdleConnections()
+		}
+		httpTransports = map[string]*http.Transport{}
+	}
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	if proxyKey != "" {
+		if u, err := url.Parse(proxyKey); err == nil {
 			tr.Proxy = http.ProxyURL(u)
 		}
 	}
 	if pool := loadEnvCertPool(); pool != nil {
-		if tr.TLSClientConfig == nil {
-			tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		}
-		tr.TLSClientConfig.RootCAs = pool
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}
 	}
+	httpTransports[proxyKey] = tr
+	return tr
+}
+
+func sharedDownloadTransport(proxyKey string) *http.Transport {
+	dlTransportMu.RLock()
+	if tr, ok := dlTransports[proxyKey]; ok {
+		dlTransportMu.RUnlock()
+		return tr
+	}
+	dlTransportMu.RUnlock()
+
+	dlTransportMu.Lock()
+	defer dlTransportMu.Unlock()
+	if tr, ok := dlTransports[proxyKey]; ok {
+		return tr
+	}
+	if len(dlTransports) >= maxCachedTransports {
+		for _, old := range dlTransports {
+			old.CloseIdleConnections()
+		}
+		dlTransports = map[string]*http.Transport{}
+	}
+	// Multi-connection Range download transport: HTTP/1.1 with compression disabled
+	// so parallel workers open distinct TCP connections and byte offsets match exactly.
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+		ReadBufferSize:        256 * 1024,
+		WriteBufferSize:       32 * 1024,
+	}
+	if proxyKey != "" {
+		if u, err := url.Parse(proxyKey); err == nil {
+			tr.Proxy = http.ProxyURL(u)
+		}
+	}
+	if pool := loadEnvCertPool(); pool != nil {
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}
+	}
+	dlTransports[proxyKey] = tr
+	return tr
+}
+
+// NewHTTPClient creates a lightweight HTTP client sharing a pooled Transport per normalized proxy.
+func NewHTTPClient(proxyStr string, timeout time.Duration) *http.Client {
+	tr := sharedHTTPTransport(resolveEffectiveProxyKey(proxyStr))
 	return &http.Client{Transport: tr, Timeout: timeout}
+}
+
+// NewDownloadHTTPClient creates a streaming/Range-optimized HTTP client sharing a pooled Transport per proxy.
+func NewDownloadHTTPClient(proxyStr string) *http.Client {
+	tr := sharedDownloadTransport(resolveEffectiveProxyKey(proxyStr))
+	return &http.Client{Transport: tr}
 }

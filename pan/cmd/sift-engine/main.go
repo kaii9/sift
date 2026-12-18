@@ -35,7 +35,7 @@ import (
 	"pandl/internal/sift"
 )
 
-const engineVersion = "2.7.0"
+const engineVersion = "2.8.0"
 
 func main() {
 	dataDirFlag := flag.String("data", "", "用户数据目录（留空使用系统默认）")
@@ -106,10 +106,14 @@ func main() {
 	}
 
 	bridge := newBridge(hub)
+	panDefaults := config.Defaults(curSettings.DownloadDir)
+	panDefaults.MaxConcurrent = curSettings.MaxConcurrent
+	panDefaults.ConnsPerTask = curSettings.Connections
+	panDefaults.SpeedLimitKB = int64(curSettings.SpeedLimitKBPS)
 	panCore, err := core.New(core.Options{
 		Interactive: true,
 		DataDir:     panDataDir,
-		Defaults:    config.Defaults(curSettings.DownloadDir),
+		Defaults:    panDefaults,
 		Events:      bridge,
 		Protector:   prot,
 		AppVersion:  *appVerFlag,
@@ -146,6 +150,7 @@ func main() {
 	if effProxy != "" {
 		panCore.Telegram.SetProxy(effProxy)
 	}
+	syncPanQueueSettings(panCore.Queue, curSettings)
 	panCore.Start()
 
 	srv := &server{
@@ -391,6 +396,34 @@ func (s *server) shutdown(b *bridge) {
 	})
 }
 
+func syncPanQueueSettings(q *queue.Manager, cur sift.Settings) {
+	if q == nil {
+		return
+	}
+	panCfg := q.Settings()
+	panChanged := false
+	if cur.DownloadDir != "" && panCfg.DownloadDir != cur.DownloadDir {
+		panCfg.DownloadDir = cur.DownloadDir
+		panChanged = true
+	}
+	if cur.MaxConcurrent >= 1 && panCfg.MaxConcurrent != cur.MaxConcurrent {
+		panCfg.MaxConcurrent = cur.MaxConcurrent
+		panChanged = true
+	}
+	if cur.Connections >= 1 && panCfg.ConnsPerTask != cur.Connections {
+		panCfg.ConnsPerTask = cur.Connections
+		panChanged = true
+	}
+	wantLimit := int64(max(0, cur.SpeedLimitKBPS))
+	if panCfg.SpeedLimitKB != wantLimit {
+		panCfg.SpeedLimitKB = wantLimit
+		panChanged = true
+	}
+	if panChanged {
+		_, _ = q.UpdateSettings(panCfg)
+	}
+}
+
 func decodeMap(raw json.RawMessage) map[string]any {
 	m := map[string]any{}
 	if len(raw) > 0 {
@@ -464,30 +497,15 @@ func (s *server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		if err != nil {
 			return nil, err
 		}
-		// Sync proxy, concurrency limit & download dir across media & pan queues
+		// Sync proxy, concurrency limit, speed limit & download dir across media & pan queues
 		s.media.SetMaxConcurrent(updated.MaxConcurrent)
+		s.media.SetSpeedLimitKBPS(updated.SpeedLimitKBPS)
 		effProxy := sift.NormalizeGoProxyURL(updated.Proxy)
 		if effProxy == "" {
 			effProxy = sift.NormalizeGoProxyURL(sift.SystemProxy())
 		}
 		s.pan.Telegram.SetProxy(effProxy)
-		panCfg := s.pan.Queue.Settings()
-		panChanged := false
-		if updated.DownloadDir != "" && panCfg.DownloadDir != updated.DownloadDir {
-			panCfg.DownloadDir = updated.DownloadDir
-			panChanged = true
-		}
-		if updated.MaxConcurrent >= 1 && panCfg.MaxConcurrent != updated.MaxConcurrent {
-			panCfg.MaxConcurrent = updated.MaxConcurrent
-			panChanged = true
-		}
-		if updated.Connections >= 1 && panCfg.ConnsPerTask != updated.Connections {
-			panCfg.ConnsPerTask = updated.Connections
-			panChanged = true
-		}
-		if panChanged {
-			_, _ = s.pan.Queue.UpdateSettings(panCfg)
-		}
+		syncPanQueueSettings(s.pan.Queue, updated)
 		return updated, nil
 
 	case "openPath":
@@ -1196,7 +1214,11 @@ func (s *server) dispatchPan(ctx context.Context, method string, raw json.RawMes
 		if p.Settings == nil {
 			return nil, errors.New("缺少设置")
 		}
-		return q.UpdateSettings(*p.Settings)
+		saved, err := q.UpdateSettings(*p.Settings)
+		if err == nil {
+			s.media.SetSpeedLimitKBPS(int(saved.SpeedLimitKB))
+		}
+		return saved, err
 
 	case "pendingCaptchas":
 		return c.PendingCaptchas(), nil

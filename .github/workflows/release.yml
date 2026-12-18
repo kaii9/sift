@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: '发布标签（留空则使用源码中的 v<AppVersion>，例如 v2.7.0）'
+        description: '发布标签（留空则使用源码中的 v<AppVersion>，例如 v2.8.0）'
         required: false
         default: ''
       draft:
@@ -215,21 +215,13 @@ jobs:
 
           跨平台极简全能链接解析与下载工具 —— Tauri 2 + React 19 晴川日夜界面 + 纯 Go 1.25 统一单引擎（内置静态 yt-dlp / FFmpeg / QuickJS，零 Python 常驻进程，完全脱离本机环境独立运行）。
 
-          ### 新功能
-          - 手机端零 App 远程访问（Web / PWA）：支持仅本机、局域网、Tailscale 私有内网免密直连与内置 Cloudflare Quick Tunnel 一键临时公网域名，支持扫码配对与在线预览
-          - 飞书 & Telegram 机器人遥控：内置飞书 WebSocket 长连接与 Telegram Long Polling，随时发送链接远程解析并触发下载，配备白名单鉴权与加密存储
-          - 资料库字幕全文检索与跨来源重复文件提醒：自动索引 .srt / .vtt / .ass / .ssa / .lrc 字幕原句与时间码，直链 MP4 等文件按类型归类并做 SHA-256 同文件检测
-          - 下载页双队列与资料库全分类支持单选、Shift 连选、全选与批量操作；解析框自动拆分无空格紧贴拼接链接
-          - [macOS] 新增 Apple Silicon (arm64) 与 Intel (x86_64) 双架构自包含签名版 DMG，零 Homebrew/外部动态库依赖
-          - [Windows] 新增 x64 与 ARM64 双架构 NSIS 安装包与免安装便携压缩包
-          - [Linux] 新增 x86_64 与 ARM64 桌面端（.AppImage / .deb）及无头服务端版（-headless.tar.gz），适配 NAS / VPS / 树莓派部署
-
-          ### 优化与修复
-          - 修复 YouTube 外挂字幕触发 429 限流问题并新增 B站 WBI 原生字幕兜底，片段下载自动对齐字幕时间轴
-          - 截取视频片段补充帧级精确剪裁与无损直切的利弊说明，原生直链流支持精确片段剪裁
-          - 已下载状态移至卡片标签栏，下载按钮保持可再次点击下载其他清晰度；小窗模式补充封面缩略图与来源网站显示
-          - 软件内通知升级为 Top-Layer 顶层浮窗，始终清晰显示在弹窗与模糊遮罩最前方；优化资料库搜索框圆角聚焦效果
-          - 删除文件时自动清理仅剩 .DS_Store / Thumbs.db 等系统元数据的空打包文件夹
+          ### 新功能与性能提升
+          - 短时复用解析结果秒启下载：解析成功后在内存脱敏缓存 yt-dlp JSON（3 分钟过期与退出自动清理，绝不保存明文 Cookie），点击下载优先 `--load-info-json` 跳过二次网页解析；遇到 403/410、失效直链、片段异常或重启恢复任务自动无缝回退原 URL 重新解析
+          - yt-dlp 常规下载新增 `--http-chunk-size 10M`（绕过 YouTube 单连接节流）与 `--retries 5 --fragment-retries 5`，保持全平台防盗链与合并稳定
+          - 原生直链视频大文件多连接加速：小红书 / 抖音 / 快手 / X / 微博等原生流对支持 Range 且 `> 8 MB` 的文件复用 Go 多连接分段下载与断点续传；小文件/无 Range 流自动回退并将读缓冲提升至 `256 KB`
+          - 后处理并行化：图文任务 6 并发下原图并与网页长图截图并行执行；视频合并后外挂字幕抓取与 B站弹幕 XML 下载并行执行，完整保留片段字幕时间轴对齐与归属文件清理
+          - 按代理共享复用 HTTP 连接池，减少封面缓存、多图贴与评论分页的重复 TLS 握手
+          - 新增统一全局下载限速开关（设置 → 下载与媒体，中英双语预设 + 自定义 MB/s）：网盘、直链与原生流即时热生效，yt-dlp 自动透传 `--limit-rate`
 
           ### 平台与安装说明
           - [macOS] 本版采用 Ad-hoc 本地签名；首次打开如提示「无法验证开发者」或「已损坏」，请在终端执行 \`xattr -cr /Applications/Sift.app\` 或在访达中右键选择「打开」

@@ -11,14 +11,20 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"pandl/internal/engine"
 	"pandl/internal/fsutil"
 )
+
+// nativeMultiConnMinSize is the minimum file size (8 MiB) for upgrading a
+// Range-capable native direct stream to multi-connection segmented download.
+var nativeMultiConnMinSize int64 = 8 << 20
 
 type exportedImage struct {
 	Index   int
@@ -384,37 +390,86 @@ func (m *MediaEngine) runGalleryTask(ctx context.Context, t *MediaTask, s Settin
 	}
 
 	var doneSteps atomic.Int64
+	var imagesDone atomic.Int64
+	var shotDone atomic.Bool
 	var totalBytes atomic.Int64
 	client := NewHTTPClient(s.Proxy, 45*time.Second)
+
+	workCtx, cancelWork := context.WithCancel(ctx)
+	defer cancelWork()
 
 	width := 2
 	if len(images) >= 100 {
 		width = 3
 	}
 
+	// Capture webpage screenshot concurrently with original images/live photos so Chrome load overlaps network I/O.
+	canShot := wantShot && (m.screenshotFn != nil || m.browser != nil)
+	screenshotRel := ""
+	screenshotNote := ""
+	var shotWg sync.WaitGroup
+	if canShot {
+		shotPath := filepath.Join(t.PackageDir, "screenshot.png")
+		shotURL := firstNonEmpty(t.postMeta.WebpageURL, t.URL)
+		captureShot := m.screenshotFn
+		if captureShot == nil {
+			captureShot = m.browser.CapturePageScreenshot
+		}
+		shotWg.Add(1)
+		go func() {
+			defer shotWg.Done()
+			defer shotDone.Store(true)
+			if serr := captureShot(workCtx, shotURL, shotPath, cookies); serr == nil {
+				screenshotRel = "screenshot.png"
+				if st, statErr := os.Stat(shotPath); statErr == nil {
+					totalBytes.Add(st.Size())
+				}
+				m.mu.Lock()
+				t.OwnedFiles = append(t.OwnedFiles, shotPath)
+				t.Rev++
+				m.mu.Unlock()
+			} else if !errors.Is(serr, context.Canceled) && workCtx.Err() == nil {
+				screenshotNote = fmt.Sprintf("未能自动捕获网页截图（%s），正文与原图已完整保存。", Redact(serr.Error()))
+			}
+			if workCtx.Err() != nil {
+				return
+			}
+			step := doneSteps.Add(1)
+			m.mu.Lock()
+			t.Downloaded = totalBytes.Load()
+			t.Progress = math.Min(0.97, float64(step)/float64(totalSteps))
+			if int(imagesDone.Load()) >= len(images) && wantMD {
+				t.Stage = "正在生成 Markdown 文档…"
+			}
+			t.Rev++
+			m.mu.Unlock()
+			m.emitTask(t, false)
+		}()
+	}
+
 	exported := make([]exportedImage, len(images))
 	var firstErr error
 	var errMu sync.Mutex
-	var wg sync.WaitGroup
-	dlSem := make(chan struct{}, 4)
+	var imgWg sync.WaitGroup
+	dlSem := make(chan struct{}, 6)
 
 	for idx, im := range images {
 		i := idx
 		img := im
-		wg.Add(1)
+		imgWg.Add(1)
 		go func() {
-			defer wg.Done()
+			defer imgWg.Done()
 			select {
 			case dlSem <- struct{}{}:
 				defer func() { <-dlSem }()
-			case <-ctx.Done():
+			case <-workCtx.Done():
 				return
 			}
 			ext := firstNonEmpty(img.Ext, "jpg")
 			fname := fmt.Sprintf("%0*d.%s", width, i+1, ext)
 			dest := filepath.Join(assetsDir, fname)
 			urls := append([]string{img.URL}, img.AltURLs...)
-			n, err := downloadWithFallback(ctx, client, urls, dest, img.Headers, cookies)
+			n, err := downloadWithFallbackLimited(workCtx, client, urls, dest, img.Headers, cookies, m.rateLimiter)
 			if err != nil {
 				errMu.Lock()
 				if firstErr == nil {
@@ -430,12 +485,17 @@ func (m *MediaEngine) runGalleryTask(ctx context.Context, t *MediaTask, s Settin
 			}
 			ei := exportedImage{Index: i + 1, RelPath: rel, Caption: img.Caption}
 
+			imgCnt := int(imagesDone.Add(1))
 			step := doneSteps.Add(1)
 			m.mu.Lock()
 			t.OwnedFiles = append(t.OwnedFiles, dest)
 			t.Downloaded = totalBytes.Load()
 			t.Progress = math.Min(0.95, float64(step)/float64(totalSteps))
-			t.Stage = fmt.Sprintf("下载图片 %d/%d", min(int(step), len(images)), len(images))
+			if imgCnt >= len(images) && canShot && !shotDone.Load() {
+				t.Stage = "正在截取原网页高清截图…"
+			} else {
+				t.Stage = fmt.Sprintf("下载图片 %d/%d", min(imgCnt, len(images)), len(images))
+			}
 			t.Rev++
 			m.mu.Unlock()
 			m.emitTask(t, false)
@@ -444,7 +504,7 @@ func (m *MediaEngine) runGalleryTask(ctx context.Context, t *MediaTask, s Settin
 				lExt := firstNonEmpty(img.LiveExt, "mp4")
 				lName := fmt.Sprintf("%0*d.%s", width, i+1, lExt)
 				lDest := filepath.Join(assetsDir, lName)
-				if ln, lerr := downloadWithFallback(ctx, client, []string{img.LiveURL}, lDest, img.Headers, cookies); lerr == nil {
+				if ln, lerr := downloadWithFallbackLimited(workCtx, client, []string{img.LiveURL}, lDest, img.Headers, cookies, m.rateLimiter); lerr == nil {
 					totalBytes.Add(ln)
 					if wantMD {
 						ei.LiveRel = filepath.Join("assets", lName)
@@ -467,9 +527,11 @@ func (m *MediaEngine) runGalleryTask(ctx context.Context, t *MediaTask, s Settin
 			exported[i] = ei
 		}()
 	}
-	wg.Wait()
+	imgWg.Wait()
 
 	if m.checkTaskStopped(t) {
+		cancelWork()
+		shotWg.Wait()
 		return
 	}
 	if firstErr != nil && len(images) > 0 {
@@ -481,10 +543,21 @@ func (m *MediaEngine) runGalleryTask(ctx context.Context, t *MediaTask, s Settin
 			}
 		}
 		if okCount == 0 {
+			cancelWork()
+			shotWg.Wait()
 			m.failTask(t, firstErr.Error(), firstErr.Error())
 			return
 		}
 	}
+
+	if canShot && !shotDone.Load() {
+		m.mu.Lock()
+		t.Stage = "正在截取原网页高清截图…"
+		t.Rev++
+		m.mu.Unlock()
+		m.emitTask(t, true)
+	}
+	shotWg.Wait()
 
 	// Keep only successfully downloaded images
 	validExported := make([]exportedImage, 0, len(exported))
@@ -492,39 +565,6 @@ func (m *MediaEngine) runGalleryTask(ctx context.Context, t *MediaTask, s Settin
 		if ei.RelPath != "" {
 			validExported = append(validExported, ei)
 		}
-	}
-
-	// Capture webpage screenshot if requested (default enabled for Markdown gallery export!)
-	screenshotRel := ""
-	screenshotNote := ""
-	if wantShot && m.browser != nil {
-		m.mu.Lock()
-		t.Stage = "正在截取原网页高清截图…"
-		t.Rev++
-		m.mu.Unlock()
-		m.emitTask(t, true)
-
-		shotPath := filepath.Join(t.PackageDir, "screenshot.png")
-		shotURL := firstNonEmpty(t.postMeta.WebpageURL, t.URL)
-		if serr := m.browser.CapturePageScreenshot(ctx, shotURL, shotPath, cookies); serr == nil {
-			screenshotRel = "screenshot.png"
-			m.mu.Lock()
-			t.OwnedFiles = append(t.OwnedFiles, shotPath)
-			t.Rev++
-			m.mu.Unlock()
-			if st, statErr := os.Stat(shotPath); statErr == nil {
-				totalBytes.Add(st.Size())
-			}
-		} else if !errors.Is(serr, context.Canceled) {
-			screenshotNote = fmt.Sprintf("未能自动捕获网页截图（%s），正文与原图已完整保存。", Redact(serr.Error()))
-		}
-		step := doneSteps.Add(1)
-		m.mu.Lock()
-		t.Downloaded = totalBytes.Load()
-		t.Progress = math.Min(0.97, float64(step)/float64(totalSteps))
-		t.Rev++
-		m.mu.Unlock()
-		m.emitTask(t, false)
 	}
 
 	if m.checkTaskStopped(t) {
@@ -619,22 +659,36 @@ func (m *MediaEngine) runDirectStreamTask(ctx context.Context, t *MediaTask, st 
 	}
 
 	cookies := LoadAllCookies(m.secrets, m.dataDir, t.extraCookies)
-	client := NewHTTPClient(s.Proxy, 0) // streaming download: bounded by context cancel
+	client := NewDownloadHTTPClient(s.Proxy) // streaming/Range download: HTTP/1.1 without gzip, bounded by ctx
 	urls := append([]string{st.URL}, st.AltURLs...)
+	statePath := downloadTarget + ".state.json"
+
+	m.mu.Lock()
+	if !slices.Contains(t.OwnedFiles, downloadTarget) {
+		t.OwnedFiles = append(t.OwnedFiles, downloadTarget)
+	}
+	if !slices.Contains(t.OwnedFiles, statePath) {
+		t.OwnedFiles = append(t.OwnedFiles, statePath)
+	}
+	m.mu.Unlock()
 
 	var dlErr error
 	for _, u := range urls {
 		if strings.TrimSpace(u) == "" {
 			continue
 		}
-		dlErr = m.streamToFile(ctx, client, u, downloadTarget, st.Headers, cookies, t)
+		dlErr = m.downloadNativeStreamURL(ctx, client, u, downloadTarget, statePath, st.Headers, cookies, s, t)
 		if dlErr == nil || errors.Is(dlErr, context.Canceled) {
 			break
 		}
 	}
 	if m.checkTaskStopped(t) {
-		if wantsSection && t.stopReason == "cancel" {
-			_ = os.Remove(srcPartial)
+		if t.stopReason == "cancel" {
+			_ = os.Remove(statePath)
+			_ = os.Remove(downloadTarget)
+			if wantsSection {
+				_ = os.Remove(srcPartial)
+			}
 		}
 		return
 	}
@@ -642,6 +696,7 @@ func (m *MediaEngine) runDirectStreamTask(ctx context.Context, t *MediaTask, st 
 		m.failTask(t, "下载失败："+dlErr.Error(), dlErr.Error())
 		return
 	}
+	_ = os.Remove(statePath)
 	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
 		m.failTask(t, "目标文件已存在或无法访问，续传文件已保留", "")
 		return
@@ -738,12 +793,21 @@ func (m *MediaEngine) runDirectStreamTask(ctx context.Context, t *MediaTask, st 
 	if srcPartial != "" {
 		_ = os.Remove(srcPartial)
 	}
+	_ = os.Remove(statePath)
+	m.mu.Lock()
+	t.OwnedFiles = slices.DeleteFunc(t.OwnedFiles, func(p string) bool {
+		return p == downloadTarget || p == statePath || p == partial
+	})
+	if !slices.Contains(t.OwnedFiles, dest) {
+		t.OwnedFiles = append(t.OwnedFiles, dest)
+	}
+	m.mu.Unlock()
 
 	// Optional cover image alongside direct video
 	if t.SaveCover && t.Thumbnail != "" {
 		cExt := imageExtFromURL(t.Thumbnail, "jpg")
 		cDest := filepath.Join(t.PackageDir, baseName+"_封面."+cExt)
-		if _, err := downloadWithFallback(ctx, NewHTTPClient(s.Proxy, 20*time.Second), []string{t.Thumbnail}, cDest, st.Headers, cookies); err == nil {
+		if _, err := downloadWithFallbackLimited(ctx, NewHTTPClient(s.Proxy, 20*time.Second), []string{t.Thumbnail}, cDest, st.Headers, cookies, m.rateLimiter); err == nil {
 			m.mu.Lock()
 			t.OwnedFiles = append(t.OwnedFiles, cDest)
 			t.Rev++
@@ -756,6 +820,226 @@ func (m *MediaEngine) runDirectStreamTask(ctx context.Context, t *MediaTask, st 
 		ctype = "audio"
 	}
 	m.finishMediaTask(t, dest, info.Size(), ctype, 0, s)
+}
+
+func buildNativeStreamHeaders(rawURL string, headers map[string]string, cookies []NetscapeCookie) http.Header {
+	hdr := make(http.Header, len(headers)+2)
+	for k, v := range headers {
+		if k != "" && v != "" {
+			hdr.Set(k, v)
+		}
+	}
+	if hdr.Get("User-Agent") == "" {
+		hdr.Set("User-Agent", desktopUA)
+	}
+	if ck := CookieHeaderForURL(cookies, rawURL); ck != "" {
+		hdr.Set("Cookie", ck)
+	}
+	return hdr
+}
+
+// probeNativeStreamRange tests whether rawURL serves 206 byte ranges with a known total size
+// and does not advertise Accept-Ranges: none.
+func probeNativeStreamRange(ctx context.Context, client *http.Client, rawURL string, hdr http.Header) (size int64, supportsRange bool, ok bool) {
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(pctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return 0, false, false
+	}
+	for k, vals := range hdr {
+		req.Header[k] = append([]string(nil), vals...)
+	}
+	req.Header.Set("Range", "bytes=0-0")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, false, false
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return 0, false, false
+	}
+	acceptRanges := strings.ToLower(strings.TrimSpace(resp.Header.Get("Accept-Ranges")))
+	if resp.StatusCode == http.StatusPartialContent {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		if acceptRanges == "none" {
+			return 0, false, true
+		}
+		var start, end int64
+		var totalStr string
+		n, _ := fmt.Sscanf(strings.TrimSpace(resp.Header.Get("Content-Range")), "bytes %d-%d/%s", &start, &end, &totalStr)
+		if n == 3 && start == 0 && totalStr != "" && totalStr != "*" {
+			if total, perr := strconv.ParseInt(totalStr, 10, 64); perr == nil && total > 0 {
+				return total, true, true
+			}
+		}
+		return 0, false, true
+	}
+	if resp.StatusCode == http.StatusOK {
+		return resp.ContentLength, false, true
+	}
+	return 0, false, false
+}
+
+func (m *MediaEngine) downloadNativeStreamURL(
+	ctx context.Context,
+	client *http.Client,
+	rawURL, partialPath, statePath string,
+	headers map[string]string,
+	cookies []NetscapeCookie,
+	s Settings,
+	t *MediaTask,
+) error {
+	// If an existing sequential .part file is present without a multi-connection checkpoint,
+	// keep resuming sequentially with streamToFile instead of truncating it.
+	_, partErr := os.Lstat(partialPath)
+	_, stateErr := os.Lstat(statePath)
+	hasLegacyPartial := partErr == nil && errors.Is(stateErr, os.ErrNotExist)
+	hasSavedMultiState := partErr == nil && stateErr == nil
+
+	conns := max(1, s.Connections)
+	hdr := buildNativeStreamHeaders(rawURL, headers, cookies)
+
+	if !hasLegacyPartial && !strings.Contains(strings.ToLower(rawURL), ".m3u8") && (conns > 1 || hasSavedMultiState) {
+		size, supportsRange, probeOK := probeNativeStreamRange(ctx, client, rawURL, hdr)
+		if probeOK && supportsRange && size > nativeMultiConnMinSize {
+			return m.downloadNativeMultiConn(ctx, client, rawURL, hdr, partialPath, statePath, size, conns, t)
+		}
+		// If a stale multi-connection state existed for a resource that no longer supports Range, clean it before single-stream fallback.
+		if hasSavedMultiState && probeOK && !supportsRange {
+			_ = os.Remove(statePath)
+			_ = os.Remove(partialPath)
+		}
+	}
+	return m.streamToFile(ctx, client, rawURL, partialPath, headers, cookies, t)
+}
+
+func (m *MediaEngine) downloadNativeMultiConn(
+	ctx context.Context,
+	client *http.Client,
+	rawURL string,
+	hdr http.Header,
+	partialPath, statePath string,
+	size int64,
+	conns int,
+	t *MediaTask,
+) error {
+	var saved engine.State
+	if err := fsutil.ReadJSON(statePath, &saved); err != nil {
+		saved = engine.State{}
+	}
+
+	var recvCounter atomic.Int64
+	getSource := func(_ context.Context, _ bool) (*engine.Source, error) {
+		return &engine.Source{
+			URL:    rawURL,
+			Header: hdr.Clone(),
+			Size:   size,
+		}, nil
+	}
+
+	dl := engine.New(engine.Options{
+		Path:     partialPath,
+		Conns:    conns,
+		MinSplit: 1 << 20,
+		BufSize:  256 << 10,
+		Client:   client,
+		Limiter:  m.rateLimiter,
+		Counter:  &recvCounter,
+	}, getSource, saved)
+
+	doneCh := make(chan struct{})
+	var reporterWg sync.WaitGroup
+	reporterWg.Add(1)
+	go func() {
+		defer reporterWg.Done()
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		lastTime := time.Now()
+		var lastRecv int64
+		ticks := 0
+		for {
+			select {
+			case <-doneCh:
+				return
+			case now := <-ticker.C:
+				ticks++
+				curRecv := recvCounter.Load()
+				dt := now.Sub(lastTime).Seconds()
+				spd := 0.0
+				if dt > 0 {
+					spd = float64(curRecv-lastRecv) / dt
+				}
+				doneBytes := dl.Downloaded()
+				totalBytes := dl.Size()
+				if totalBytes <= 0 {
+					totalBytes = size
+				}
+				active := dl.ActiveConns()
+				stage := "下载中"
+				if active > 1 {
+					stage = fmt.Sprintf("多线程下载中 (%d 连接)", active)
+				}
+				m.mu.Lock()
+				t.Downloaded = doneBytes
+				if totalBytes > 0 {
+					t.Total = totalBytes
+					t.Progress = math.Min(0.99, float64(doneBytes)/float64(totalBytes))
+				}
+				t.Speed = spd
+				if totalBytes > doneBytes && spd > 0 {
+					eta := float64(totalBytes-doneBytes) / spd
+					t.ETA = &eta
+				} else {
+					t.ETA = nil
+				}
+				t.Stage = stage
+				t.Rev++
+				m.mu.Unlock()
+				m.emitTask(t, false)
+				if ticks%6 == 0 {
+					_ = fsutil.WriteJSON(statePath, dl.Checkpoint())
+				}
+				lastTime = now
+				lastRecv = curRecv
+			}
+		}
+	}()
+
+	err := dl.Run(ctx)
+	close(doneCh)
+	reporterWg.Wait()
+
+	if err != nil {
+		if ctx.Err() != nil {
+			m.mu.RLock()
+			stopReason := t.stopReason
+			m.mu.RUnlock()
+			if stopReason == "cancel" {
+				_ = os.Remove(statePath)
+				_ = os.Remove(partialPath)
+			} else {
+				_ = fsutil.WriteJSON(statePath, dl.Checkpoint())
+			}
+		} else {
+			_ = fsutil.WriteJSON(statePath, dl.Checkpoint())
+		}
+		return err
+	}
+
+	_ = os.Remove(statePath)
+	m.mu.Lock()
+	t.Downloaded = size
+	t.Total = size
+	t.Progress = 0.99
+	t.Speed = 0
+	t.ETA = nil
+	t.Rev++
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *MediaEngine) streamToFile(ctx context.Context, client *http.Client, rawURL, partialPath string, headers map[string]string, cookies []NetscapeCookie, t *MediaTask) error {
@@ -837,13 +1121,18 @@ func (m *MediaEngine) streamToFile(ctx context.Context, client *http.Client, raw
 	}
 	defer f.Close()
 
-	buf := make([]byte, 64*1024)
+	buf := make([]byte, 256*1024)
 	done := offset
 	lastTime := time.Now()
 	var lastBytes int64 = offset
 	for {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
+			if m.rateLimiter != nil {
+				if werr := m.rateLimiter.WaitN(ctx, n); werr != nil {
+					return werr
+				}
+			}
 			if total > 0 && int64(n) > total-done {
 				return errors.New("服务器返回的媒体内容超出预期长度")
 			}
@@ -967,6 +1256,10 @@ func (m *MediaEngine) finishMediaTask(t *MediaTask, finalPath string, fsize int6
 }
 
 func downloadWithFallback(ctx context.Context, client *http.Client, urls []string, dest string, headers map[string]string, cookies []NetscapeCookie) (int64, error) {
+	return downloadWithFallbackLimited(ctx, client, urls, dest, headers, cookies, nil)
+}
+
+func downloadWithFallbackLimited(ctx context.Context, client *http.Client, urls []string, dest string, headers map[string]string, cookies []NetscapeCookie, limiter *engine.RateLimiter) (int64, error) {
 	var lastErr error
 	for _, u := range urls {
 		u = strings.TrimSpace(u)
@@ -999,12 +1292,38 @@ func downloadWithFallback(ctx context.Context, client *http.Client, urls []strin
 			_ = resp.Body.Close()
 			continue
 		}
-		data, err := io.ReadAll(io.LimitReader(resp.Body, 128<<20))
+		var bodyBuf bytes.Buffer
+		limited := io.LimitReader(resp.Body, 128<<20)
+		readBuf := make([]byte, 64*1024)
+		var readErr error
+		for {
+			n, rerr := limited.Read(readBuf)
+			if n > 0 {
+				if limiter != nil {
+					if werr := limiter.WaitN(ctx, n); werr != nil {
+						readErr = werr
+						break
+					}
+				}
+				_, _ = bodyBuf.Write(readBuf[:n])
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				readErr = rerr
+				break
+			}
+		}
 		_ = resp.Body.Close()
-		if err != nil {
-			lastErr = err
+		if readErr != nil {
+			if errors.Is(readErr, context.Canceled) {
+				return 0, readErr
+			}
+			lastErr = readErr
 			continue
 		}
+		data := bodyBuf.Bytes()
 		if len(data) == 0 {
 			lastErr = errors.New("空响应")
 			continue

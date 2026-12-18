@@ -13,7 +13,7 @@ import (
 const (
 	AppName    = "Sift"
 	AppCnName  = "析流"
-	AppVersion = "2.7.0"
+	AppVersion = "2.8.0"
 )
 
 // DefaultDataDir returns the persistent user data directory:
@@ -73,6 +73,7 @@ type Settings struct {
 	MaxConcurrent        int            `json:"max_concurrent"`
 	FragmentThreads      int            `json:"fragment_threads"`
 	Connections          int            `json:"connections"`
+	SpeedLimitKBPS       int            `json:"speed_limit_kbps"`
 	FilenameTemplate     string         `json:"filename_template"`
 	CodecPreference      string         `json:"codec_preference"`
 	Proxy                string         `json:"proxy"`
@@ -127,6 +128,7 @@ func DefaultSettings() Settings {
 		MaxConcurrent:        3,
 		FragmentThreads:      4,
 		Connections:          8,
+		SpeedLimitKBPS:       0,
 		FilenameTemplate:     "title_quality",
 		CodecPreference:      "compat",
 		CookieMode:           "none",
@@ -183,6 +185,11 @@ func (s *Settings) normalize() {
 		s.Connections = 8
 	} else if s.Connections > 32 {
 		s.Connections = 32
+	}
+	if s.SpeedLimitKBPS < 0 {
+		s.SpeedLimitKBPS = 0
+	} else if s.SpeedLimitKBPS > 1048576 {
+		s.SpeedLimitKBPS = 1048576
 	}
 	if s.FontScale == 0 {
 		s.FontScale = 100
