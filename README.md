@@ -1,142 +1,208 @@
-# Sift · 析流
+<p align="center">
+  <img src="desktop/public/sift-icon.png" width="76" height="76" alt="Sift">
+</p>
 
-跨平台（**macOS** `arm64` / `x86_64` · **Windows** `x64` / `arm64` · **Linux** 桌面版 & 无头服务端版）极简全能链接解析与下载工具 —— **Tauri 2 + React 19 / TypeScript** 晴川日夜界面 + **纯 Go 1.25 统一单引擎 (`sift-engine`)** + 内置静态 **FFmpeg / FFprobe / QuickJS / yt-dlp**，**零 Python 常驻进程、完全脱离本机环境独立运行**，同时内置手机端 PWA 远程访问与飞书 / Telegram 机器人遥控。
+<h1 align="center">Sift · 析流</h1>
 
-## 核心能力
+<p align="center">
+  把视频、图文、网盘分享和文件直链放进同一个下载队列。<br>
+  在电脑上整理素材，也可以用手机把任务发给家里的电脑或 NAS。
+</p>
 
-- **稳健高速下载引擎（v2.8.0 性能优化）**
-  - **短时复用解析结果秒启下载**：解析成功后在内存短时缓存脱敏后的 yt-dlp 信息 JSON（3 分钟自动过期与退出清理，彻底剥离明文 Cookie），3 分钟内点击下载直接 `--load-info-json` 免二次网页解析；遇到链接失效 / 403 / 410、片段剪裁异常或重启恢复任务时自动无缝回退原链接重新解析。
-  - **常规下载提速与原生流多连接加速**：常规 yt-dlp 下载默认启用 `--http-chunk-size 10M`（规避 YouTube 单连接节流）及 `--retries 5 --fragment-retries 5`；小红书 / 抖音 / 快手 / X / 微博等原生直链视频在支持 `Accept-Ranges: bytes` 且体积超过 `8 MB` 时自动启用多连接分段下载与断点续传，小文件与不支持 Range 的流使用 `256 KB` 缓冲单流下载。
-  - **后处理全并发 & HTTP 连接池复用**：图文任务 6 并发下载原图并与 Chrome 网页长图截图并行执行；视频主轨合并后外挂字幕抓取与 B站弹幕 XML 转换并发执行；全站按代理共享复用 HTTP/2 连接池减少重复 TLS 握手。
-  - **统一全局下载限速**：在「设置 → 下载与媒体」提供一键限速预设（不限速 / 2 / 5 / 10 / 20 MB/s）与自定义 MB/s 输入，网盘、直链与原生视频流即时热生效，yt-dlp 任务自动透传 `--limit-rate`。
-- **主流平台视频与图文全覆盖**
-  - **视频 / 直播录像**：B站（含 UP 主主页 / 收藏夹 / 合集 / 4K / 杜比 / 弹幕 / 外挂与 AI 字幕）、YouTube（外挂字幕自动避开 429 限流）、X (Twitter)、TikTok、抖音、快手、小红书、Instagram、微博、Reddit、Vimeo、Twitch、Facebook 等上千站点；支持多音轨选择与原生流 / yt-dlp 双模式片段剪裁（帧级精确重编码 vs 无损直切，片段字幕自动时间轴对齐）。
-  - **图文帖子归档（默认 Markdown + 网页截图）**：支持小红书、抖音、快手、TikTok Photo Mode、X、微博、Instagram、Reddit 等图文/多图贴，自动保存原尺寸原图、Live Photo 实况视频、完整正文 Markdown 与原网页长图截图。
-- **网盘直链 / BT / Telegram / 普通 HTTP 直链**
-  - **网盘分享**：百度网盘、夸克网盘、123云盘、Mega 文件树预览、搜索勾选与多连接断点续传。
-  - **BT / 磁力**：支持 `magnet:` 磁力链接与 `.torrent` 拖入挑文件下载，完成后自动做哈希校验且不后台做种。
-  - **Telegram**：公开/私有频道与群组按文件类型批量高速下载。
-  - **普通 HTTP 文件直链**：自动识别常见文件后缀、GitHub Release 及无后缀二进制下载流（`Content-Disposition` 探测），接入 Go 多分片高速队列，并按扩展名准确归类视频/音频/图片与进行跨来源 SHA-256 重复文件提醒。
-- **手机端 PWA 远程访问、机器人遥控与 Linux 无头部署**
-  - **零 App 手机访问**：在「设置 → 网络与手机访问」一键开启远程 Web / PWA 界面，支持**仅本机**、**家庭局域网**、**Tailscale 私有内网**（可选同机 Tailscale 免密直连）以及内置 **Cloudflare Quick Tunnel 一键临时公网域名**，手机扫码即可添加到主屏幕并支持 iOS 快捷指令直达与在线视频预览。
-  - **飞书 & Telegram 机器人遥控**：在「设置 → 机器人遥控」直接配置飞书（WebSocket 长连接，无需公网 IP）或 Telegram Bot（Long Polling + 内联画质按钮），随时给机器人发链接远程解析并触发下载，内置白名单鉴权与 AES-256-GCM 凭据加密。
-  - **Linux 无头服务端版（NAS / VPS / 树莓派）**：提供 `linux-amd64-headless.tar.gz` 与 `linux-arm64-headless.tar.gz`，解压即含 `sift-engine`、`web/` 与全套静态工具链，一行 `./start.sh` 即可启动完整 Web/PWA 与机器人下载服务。
-- **清爽的文件归档、检索与批量管理**
-  - **独立打包文件夹**：每次下载按 `[<来源>-<类型>] <内容名称>/` 归档，封面、字幕、弹幕、图文资源不再散落；删除文件时自动清理仅剩 `.DS_Store` / `Thumbs.db` 等系统元数据的空目录。
-  - **队列分离、多选与防误删**：下载页拆分「未完成 / 已下载」双队列，下载页与资料库全部分类均支持单选、Shift 连选、全选与批量操作；提供「删除记录（保留本地文件）」与「删除文件（记录与文件一并删除）」双操作；软件外手动移动/删除的文件自动标记为「文件被移动」并保留历史。
-  - **资料库多维检索与字幕全文搜索**：按「视频与图文 / 网盘 / BT·TG / 解析历史」与具体来源网站细分筛选，支持防盗链封面缓存，并自动索引 `.srt / .vtt / .ass / .ssa / .lrc` 字幕文件，输入台词关键词即可精准定位到对应视频与时间码。
-- **进阶工具与效率体验**
-  - **小窗模式 & 窗口置顶**：一键切换紧凑浮窗并置顶于最顶层（展示封面、来源网站与实时进度），边逛网页边复制解析；再次点击无缝还原原有窗口位置与大小。
-  - **批量导入与拼接链接智能提取**：支持一次粘贴多条链接、紧贴无空格拼接链接或混排段落文本（自动剔除中英文标点、识别无协议头短链），支持选择/拖拽 `.txt / .md / .csv / .urls / .list` 文本文件批量提取，并提供一键勾选批量下载。
-  - **中英双语切换**：内置完整中文 / English 界面，在「设置 → 外观与通用」随时切换并持久化。
-  - **更多专业工具**：B站弹幕内置 FFmpeg 硬件加速硬烧录压制、B站/YouTube 评论导出（HTML/CSV）、Chrome CDP 站内登录与网页媒体嗅探、Google Drive 自动上传、动态并发调度、系统完成通知与 Top-Layer 软件内通知、浅色/深色/OLED 主题与字体无级缩放（85%–130%）。
+<p align="center">
+  <a href="https://github.com/kaii9/sift/releases/latest"><strong>下载最新版</strong></a> ·
+  <a href="#安装桌面版">选择安装包</a> ·
+  <a href="#第一次下载">使用指南</a> ·
+  <a href="#用手机遥控">手机访问</a> ·
+  <a href="docs/headless.md">NAS 部署</a> ·
+  <a href="#从源码构建">源码构建</a>
+</p>
 
-## 首次运行说明（无付费商业签名）
+https://github.com/user-attachments/assets/fe3a020f-76db-40b8-96ab-80c80b9dac80
 
-本项目开源免费分发，未购买 Apple / Microsoft 商业代码签名证书，首次启动时各系统可能会出现来源安全提示：
+**45 秒无声演示** · [下载原片（MP4，1080p，7.75 MB）](https://github.com/kaii9/sift/raw/refs/heads/main/docs/media/sift.mp4) · [仓库内文件](docs/media/sift.mp4)
 
-- **macOS（`arm64` Apple Silicon / `x86_64` Intel）**：
-  - 将 `Sift.app` 拖入「应用程序」后，若提示「无法验证开发者」或「已损坏」，请在终端执行以下命令清除隔离属性后打开：
-    ```bash
-    xattr -cr /Applications/Sift.app
-    ```
-    也可在「访达」中右键 `Sift.app` → 点击「打开」完成首次放行。
-- **Windows（`x64` / `arm64` 安装版与便携版）**：
-  - 首次运行安装程序或便携版 `Sift.exe` 若弹出 Windows Defender SmartScreen 蓝屏拦截，请点击**「更多信息」→「仍要运行」**即可。
-  - Windows ARM64 版原生编译 Go 引擎、Tauri 宿主与 FFmpeg；部分尚未发布 win-arm64 原生版的辅助工具（如 QuickJS）通过 Windows 11 Prism 自动兼容运行。
-- **Linux 桌面版（`.AppImage` / `.deb`）**：
-  - `.AppImage` 首次运行需赋予可执行权限：
-    ```bash
-    chmod +x Sift-*-linux-*.AppImage
-    ./Sift-*-linux-*.AppImage
-    ```
-  - `.deb` 可通过 `sudo apt install ./Sift-*-linux-*.deb` 安装。
-- **Linux 无头服务端版（`-headless.tar.gz`，适用于 NAS / VPS / 树莓派）**：
-  ```bash
-  tar -xzf Sift-*-linux-amd64-headless.tar.gz   # 树莓派 / ARM64 请使用 arm64 包
-  cd Sift-*-linux-*-headless
-  # 方式 1：默认监听 127.0.0.1:8787（配合 Tailscale / Cloudflare Tunnel / 反向代理）
-  ./start.sh
-  # 方式 2：指定固定访问令牌、监听地址与数据目录
-  SIFT_WEB_TOKEN="your-strong-token" ./start.sh -http 0.0.0.0:8787 -data ~/.local/share/sift
-  ```
+演示中的任务和速度为模拟数据，实际可用的画质、字幕和速度取决于内容来源、账号权限与网络条件。片中的 AI 操作需要另行配置命令行工具和 AI 客户端。
 
-> **平台账号提示**：B站 4K/杜比画质与外挂/AI 字幕、百度网盘 / 夸克网盘文件下载依赖平台登录态，请在右上角「账号中心」完成扫码或站内登录后使用。
+## 安装桌面版
 
-## 架构概览
+打开 [GitHub Releases](https://github.com/kaii9/sift/releases/latest)，展开 **Assets**，按系统和处理器选择。发布包已包含下载引擎、yt-dlp、FFmpeg、FFprobe 和 QuickJS，日常使用无需安装开发环境。
 
-| 层级 | 技术栈 | 职责 |
+| 系统 | 选择的文件名结尾 | 安装方式 |
 | --- | --- | --- |
-| 桌面宿主与前端 | Tauri 2 (Rust) + React 19 + TypeScript + Tailwind CSS v4 + Framer Motion | `desktop/` — 晴川日夜界面、系统托盘、全局快捷键、小窗切换与原生窗口生命周期 |
-| 统一后台引擎 | Go 1.25 (`pan/cmd/sift-engine`, `CGO_ENABLED=0`) | 视频/图文原生解析、队列与分片下载、SQLite 资料库与字幕检索、网盘/BT/Telegram、远程 Web/SSE/PWA、Cloudflare 隧道、飞书/Telegram 机器人与 CDP 嗅探 |
-| 内置独立工具链 | 官方 onedir `yt-dlp` + 静态 `ffmpeg`/`ffprobe` + 轻量静态 `qjs` (QuickJS) | 随应用一并打入各平台安装包 / 便携包 / 无头包，仅按需短暂调用，完全不依赖本机 Homebrew / Python / Node / FFmpeg |
+| macOS · Apple 芯片 | `macos-arm64.dmg` | 打开磁盘映像，把 `Sift.app` 拖到「应用程序」 |
+| macOS · Intel | `macos-x86_64.dmg` | 同上 |
+| Windows · Intel / AMD | `windows-x64-setup.exe` 或 `windows-x64.zip` | 运行安装程序，或完整解压便携包后打开 `Sift.exe` |
+| Windows · ARM | `windows-arm64-setup.exe` 或 `windows-arm64.zip` | 同上 |
+| Linux 桌面 | `linux-x86_64` 或 `linux-arm64`，选 `.deb` 或 `.AppImage` | Debian / Ubuntu 可安装 deb，AppImage 添加执行权限后运行 |
+| Linux 服务器 / NAS / 树莓派 | `linux-amd64-headless.tar.gz` 或 `linux-arm64-headless.tar.gz` | 按 [无头部署指南](docs/headless.md) 启动，用浏览器访问 |
 
-用户配置、历史数据库与加密凭据统一保存于系统应用数据目录，版本升级不丢失：
-- **macOS**：`~/Library/Application Support/VideoDownloader`（本机独立密钥 `.master.key` 0600 + AES-256-GCM 加密，无钥匙串弹窗）
-- **Windows**：`%APPDATA%\VideoDownloader`（Windows DPAPI 加密）
-- **Linux**：`~/.local/share/VideoDownloader`（AES-256-GCM 本地加密）
+<details>
+<summary>如何确认架构、校验文件和完成首次启动</summary>
 
-## 本地开发与构建
-
-### 环境依赖
-- **Go 1.25+**
-- **Node.js 22+**
-- **Rust（stable）**
-
-### macOS（`arm64` & `x86_64`）
+- **macOS** 在「关于本机」查看芯片。**Windows** 在「设置 → 系统 → 系统信息」查看系统类型。**Linux** 运行 `uname -m`，`x86_64` 对应桌面版 `x86_64` 和无头版 `amd64`，`aarch64` 对应 `arm64`。
+- 从同一版本下载 `SHA256SUMS.txt`。在下载目录执行下方对应命令，将结果与清单中**同名文件**的 SHA-256 逐位比对。如果不一致，请重新下载。
+- macOS 和 Windows 可能提示开发者未经验证。请先确认发布来源、文件校验值与系统提示。便携版请保留解压后的完整目录，单独移动 `Sift.exe` 会丢失引擎和工具。
 
 ```bash
-# 开发模式（热重载）
-./scripts/run_mac.sh
-
-# 一键打包自包含签名版 dist/Sift.app 与 dist/installer/Sift-<ver>-macos-<arch>.dmg
-./scripts/build_mac.sh                 # 默认构建当前本机架构
-./scripts/build_mac.sh --arch arm64    # 指定构建 Apple Silicon (arm64)
-./scripts/build_mac.sh --arch x86_64   # 指定构建 Intel (x86_64)
+# macOS
+shasum -a 256 Sift-*.dmg
+# Linux，在只存放所选安装包与清单的目录中运行
+sha256sum --check --ignore-missing SHA256SUMS.txt
 ```
-
-> `./scripts/build_mac.sh` 会自动审计 `.app` 内所有二进制确保零 `/opt/homebrew` / `/usr/local` 动态库依赖、校验目标架构匹配，并对内置工具与主应用执行深度签名验证。
-
-### Windows（`x64` & `arm64`）
 
 ```powershell
-# 一键编译 sift-engine.exe、拉取独立版 yt-dlp / ffmpeg+ffprobe / qjs 并构建 NSIS 安装包与便携压缩包
-.\scripts\build_win.ps1                # 默认当前主机架构
-.\scripts\build_win.ps1 -Arch x64      # 输出 Sift-<ver>-windows-x64-setup.exe 与 .zip
-.\scripts\build_win.ps1 -Arch arm64    # 输出 Sift-<ver>-windows-arm64-setup.exe 与 .zip
+# Windows PowerShell
+Get-ChildItem -File -Path .\Sift-*.exe, .\Sift-*.zip | Get-FileHash -Algorithm SHA256
 ```
 
-### Linux（`x86_64` & `arm64` 桌面版与无头版）
+Linux 桌面版按下载的文件类型选择一组命令，当前目录只保留一个对应安装包。
 
 ```bash
-# 构建桌面版（.AppImage + .deb）与无头版（-headless.tar.gz）
-./scripts/build_linux.sh --mode all --arch x86_64
-./scripts/build_linux.sh --mode all --arch arm64
+# Debian / Ubuntu
+sudo apt install ./Sift-*-linux-*.deb
 
-# 仅构建无头服务端版（无需 GTK / WebKit2GTK 依赖）
-./scripts/build_linux.sh --mode headless --arch amd64
+# AppImage
+chmod +x Sift-*-linux-*.AppImage
+./Sift-*-linux-*.AppImage
 ```
 
-## 目录结构
+</details>
+
+## 第一次下载
+
+1. **选好位置。** 打开右上角「偏好设置 → 下载与媒体」，确认「默认保存目录」。首次使用默认为用户主目录下的 `Downloads/链接解析下载器`。
+2. **粘贴链接。** 在「解析」页的空输入框粘贴一条视频页面链接，默认会自动解析。如果关闭了自动解析，按 `Enter` 开始。多条链接可用 `Shift + Enter` 换行，也可以直接粘贴一段分享文案批量解析。
+3. **选择内容。** 视频在结果卡片上选清晰度，按需开启「字幕」或「弹幕」，点击「下载」。网盘分享先展开文件树，勾选需要的文件。如果提示登录，从「账号中心」连接对应平台后重新解析。
+4. **查看结果。** 在「下载 → 未完成」查看进度、暂停或重试。完成后切到「已下载」打开文件所在目录，也可以在「资料库」按标题、来源或字幕台词找回内容。
+
+**无需登录即可试用。** 复制下面这条链接，粘贴到「解析」页，就能用 Sift 保存上面的演示视频。文件直链会直接进入下载队列，跳过画质选择。
 
 ```text
-├── .github/workflows/ci.yml      # macOS + Windows 双平台 CI（Go / Frontend / Rust / Windows 实机安装包验收）
-├── .github/workflows/release.yml # 全平台自动发布流水线（macOS / Windows / Linux 桌面与无头 + SHA256SUMS.txt）
-├── desktop/                      # Tauri 2 (Rust) + React 19 / TypeScript 桌面端与 PWA 前端
-├── pan/                          # Go 1.25 统一后台引擎 (sift-engine) 及核心模块
-├── scripts/                      # macOS / Windows / Linux 自动化构建、签名与验收脚本
-├── LICENSE                       # GNU General Public License v3.0
-└── README.md
+https://raw.githubusercontent.com/kaii9/sift/main/docs/media/sift.mp4
 ```
 
-## 发布与自定义配置
+### 常用操作
 
-1. **全平台自动发布**：推送 `v*` 标签（如 `git tag v2.8.0 && git push origin v2.8.0`）或在 GitHub Actions 手动触发 `Release` 工作流，即可自动并行构建 12 份全平台产物及 `SHA256SUMS.txt` 并发布至 GitHub Releases。
-2. **官方版本更新检查**：已在 [pan/internal/sift/update.go](pan/internal/sift/update.go) 默认配置官方仓库 `kaii9/sift`（支持 macOS / Windows / Linux 双架构匹配，也可通过环境变量 `SIFT_UPDATE_REPO="owner/repo"` 覆盖）。
-3. **Telegram 内置 API 凭据**：默认引导用户在账号中心填写自己的 `api_id` / `api_hash`；如需打包内置，请参考 [pan/internal/provider/telegram/builtin/README.md](pan/internal/provider/telegram/builtin/README.md)。
+| 想做什么 | 怎么操作 |
+| --- | --- |
+| 只保存带字幕的 30 秒 | 在「解析」页开启「字幕」，点击视频卡片的剪刀，输入 `0:30` 和 `1:00`，选择「开始截取下载」。有可用字幕时，片段字幕会按新起点校时 |
+| 精确控制剪辑起点 | 勾选「帧级精确剪裁」会重新编码。取消勾选可无损直切，起点可能移到附近的关键帧 |
+| 从文档批量下载 | 点击「导入文本」或拖入 `.txt`、`.md`、`.csv`、`.urls`、`.list`，解析后勾选条目，点击「下载所选」 |
+| 归档图文 | 粘贴图文帖链接，保存图片和 Markdown 正文。网页长截图还需要可用的浏览器环境 |
+| 切换剪辑或追番设置 | 在「偏好设置 → 下载与媒体 → 一键场景预设」选择「剪辑素材模式」或「B站追番弹幕模式」。后者会额外保留无弹幕原片 |
+| 控制带宽 | 在「下载与媒体」设置同时下载数和全局下载限速。网盘、直链和原生视频流可即时调整，yt-dlp 在新任务中应用限速 |
+| 边浏览边下载 | 切换到小窗模式并开启窗口置顶，复制链接后即可查看解析结果和下载进度 |
+| 将文件同步到 Google Drive | 从「账号中心」连接自己的 Google Drive，再在「下载与媒体」中开启「下载完成后自动上传至 Google Drive」 |
+| 清理历史 | 选「删除记录」可保留本地文件。选择「删除文件」还会移除本地文件 |
+
+### 支持的来源
+
+- **视频与图文** · B 站、YouTube、小红书、抖音、快手、微博、X、Instagram、TikTok、Reddit 等。根据来源可选择音轨、抓取字幕、保存封面或导出评论。
+- **网盘与文件** · 百度网盘、夸克网盘、123 云盘、MEGA、HTTP(S) 直链和 GitHub Release 附件。支持的来源可分段下载和断点续传。
+- **BT 与 Telegram** · 粘贴 `magnet:`、拖入 `.torrent` 后选择文件，或在「账号中心」登录 Telegram，保存自己有权访问的频道和群组媒体。
+
+## 用手机遥控
+
+1. 保持电脑上的 Sift 运行。打开「偏好设置 → 网络与手机访问」，在「手机远程网页访问」选择连接方式，开启开关。
+2. **在家里**，手机和电脑连到同一可信 Wi-Fi，选择「家庭局域网」。**在外面**，两台设备加入同一个 Tailscale 私网，选择「Tailscale 私有内网」。只在本机使用时选择「仅本机」。
+3. 用手机扫描配对二维码，或打开界面显示的地址并输入访问令牌。浏览器支持时，可把页面添加到主屏幕。
+4. 在手机上粘贴链接、选择画质并提交。**文件保存在运行 Sift 的电脑上**，手机可以查看队列和预览支持的媒体。
+
+配对二维码、链接和令牌都能授予访问权限，请勿公开分享。需要撤销配对时点击「重置令牌」。Cloudflare 临时隧道会创建公网入口，用完后关闭。
+
+<details>
+<summary>通过飞书或 Telegram 机器人发送链接</summary>
+
+在桌面端「偏好设置 → 机器人遥控」选择平台，面板内有对应的配置指引。
+
+- **飞书 / Lark** 创建带机器人能力的自建应用，配置长连接、接收消息和卡片交互事件，发布后填写 App ID 和 App Secret。
+- **Telegram** 向 `@BotFather` 发送 `/newbot` 创建机器人，将 Bot Token 填入配置。此处用于遥控下载，与「账号中心」里的 Telegram 媒体登录分开配置。
+
+保存并开启机器人，给它发送 `/whoami`，核对自己的用户 ID 后加入白名单，再发送链接测试。机器人设置只能在桌面端修改。
+
+</details>
+
+## 在 NAS 或服务器上运行
+
+Linux 无头版把引擎和 Web 界面放在同一台主机上。下载对应的 `headless.tar.gz` 并校验后，在只包含这一份压缩包的目录里运行以下 Bash 命令。示例用 OpenSSL 生成临时令牌，适合首次试用。
+
+```bash
+tar -xzf Sift-*-linux-*-headless.tar.gz &&
+cd Sift-*-linux-*-headless &&
+token=$(openssl rand -hex 32) &&
+printf '本次访问令牌 %s\n' "$token" &&
+SIFT_WEB_TOKEN="$token" ./start.sh -http 127.0.0.1:8787 -data "$HOME/.local/share/sift"
+```
+
+在主机浏览器打开 `http://127.0.0.1:8787`，粘贴上面打印的令牌。远程使用时，在自己的电脑上运行 `ssh -N -L 18787:127.0.0.1:8787 用户名@服务器地址`，保持连接并打开 `http://127.0.0.1:18787`。按 `Ctrl + C` 可停止前台进程。
+
+**[完整部署指南](docs/headless.md)** 包含自动选择架构、校验发布包、固定令牌、指定下载盘、systemd 用户服务、升级回退和连接排查。
+
+## 常见问题
+
+**为什么解析不到高画质或字幕？**
+
+先在原站确认资源可用，再通过「账号中心」登录有相应权限的账号并重新解析。平台未提供字幕时，开启「字幕」也不会自动生成字幕。
+
+**手机打不开页面怎么办？**
+
+检查主机是否休眠、访问开关是否开启，以及手机能否连到所选网络。手机上的 `127.0.0.1` 指向手机自身，请使用桌面端显示的地址。使用 Tailscale 时先确认两端都已连接。
+
+**升级时要备份什么？**
+
+退出 Sift，分别备份下载目录和完整数据目录。后者包含设置、任务、历史记录和本机凭据，请妥善保管。无头版指定了 `-data` 时以该目录为准。
+
+| 桌面系统 | 默认数据目录 |
+| --- | --- |
+| macOS | `~/Library/Application Support/VideoDownloader` |
+| Windows | `%APPDATA%\VideoDownloader` |
+| Linux | `$XDG_DATA_HOME/VideoDownloader` 或 `~/.local/share/VideoDownloader`，旧安装可能沿用 `~/VideoDownloader` |
+
+**如何反馈问题？**
+
+在 [Issues](https://github.com/kaii9/sift/issues) 提供系统、处理器、Sift 版本、复现步骤和错误信息。请先遮盖 Cookie、令牌、二维码、私人链接和账号信息。
+
+## 从源码构建
+
+[桌面端与 Web 界面](desktop/) 使用 Tauri 2、React 19 和 TypeScript。[Go 引擎](pan/cmd/sift-engine/) 负责解析、任务队列、SQLite 资料库和远程访问。安装 Go 1.25+、Node.js 22 和 npm。构建桌面版还需要 Rust stable 和系统构建工具。第一次打包会联网获取依赖和内置工具。
+
+```bash
+git clone https://github.com/kaii9/sift.git
+cd sift
+```
+
+在目标系统的仓库根目录运行对应命令。安装包输出到 `dist/installer/`。
+
+| 目标 | 命令 | 说明 |
+| --- | --- | --- |
+| macOS 开发 | `./scripts/run_mac.sh` | 需要 Xcode 命令行工具，启动 Tauri 热重载 |
+| macOS 打包 | `./scripts/build_mac.sh` | 默认使用本机架构，可选 `--arch arm64` 或 `--arch x86_64` |
+| Windows 打包 | `.\scripts\build_win.ps1 -Arch x64` | 使用 PowerShell 和 MSVC C++ 构建工具，ARM 设备可选 `-Arch arm64` |
+| Linux 桌面及无头版 | `./scripts/build_linux.sh --mode all --arch x86_64` | ARM 设备可选 `--arch arm64`。GTK 和 WebKitGTK 等依赖见 [Linux 构建步骤](.github/workflows/release.yml) |
+| Linux 仅无头版 | `./scripts/build_linux.sh --mode headless --arch amd64` | 也支持 `arm64`，无需 Rust、GTK 或 WebKitGTK |
+
+<details>
+<summary>引擎实现、本地检查与发布</summary>
+
+解析成功后，引擎短时缓存脱敏的 yt-dlp 信息，3 分钟内开始下载可复用结果。若链接失效则回退到原地址重新解析。支持 HTTP Range 的较大原生视频流可分段传输，图文归档和视频后处理也能并行执行。模块说明见 [Go 引擎文档](pan/README.md)。
+
+在仓库根目录执行以下检查。
+
+```bash
+(cd pan && go test -tags nowebtorrent,purego_utp ./...)
+(cd desktop && npm ci && npm run build)
+(cd desktop/src-tauri && cargo check)
+```
+
+- [持续集成](.github/workflows/ci.yml) 在 macOS、Windows 和 Linux 检查代码和构建。[发布流程](.github/workflows/release.yml) 由 `v*` 标签或手动操作触发，生成各平台产物与 `SHA256SUMS.txt`。
+- [更新检查](pan/internal/sift/update.go) 默认使用 `kaii9/sift`。自行分发时可通过 `SIFT_UPDATE_REPO=owner/repo` 指定仓库。
+- Telegram 用户可以在账号中心填写自己的 API ID 和 API Hash。内置配置见 [Telegram 构建说明](pan/internal/provider/telegram/builtin/README.md)。
+
+</details>
 
 ## 开源协议与致谢
 
-本项目基于 **GNU General Public License v3.0**（详见 [LICENSE](LICENSE)）发布。
+Sift 采用 [GNU GPL v3.0](LICENSE)。请只下载和保存你有权使用的内容。
 
-- 打包内置或依赖的优秀开源组件：[yt-dlp](https://github.com/yt-dlp/yt-dlp)、[FFmpeg](https://ffmpeg.org/)（macOS 静态构建来自 [Martin Riedl](https://ffmpeg.martin-riedl.de/) / [ffmpeg-ffprobe-static](https://github.com/descriptinc/ffmpeg-ffprobe-static)，Windows 与 Linux 来自 [yt-dlp/FFmpeg-Builds](https://github.com/yt-dlp/FFmpeg-Builds)）、[quickjs-ng](https://github.com/quickjs-ng/quickjs)、[Tauri](https://v2.tauri.app/)。
+感谢 [yt-dlp](https://github.com/yt-dlp/yt-dlp)、[FFmpeg](https://ffmpeg.org/)、[QuickJS-NG](https://github.com/quickjs-ng/quickjs) 和 [Tauri](https://v2.tauri.app/)。FFmpeg 构建来源包括 [Martin Riedl](https://ffmpeg.martin-riedl.de/)、[ffmpeg-ffprobe-static](https://github.com/descriptinc/ffmpeg-ffprobe-static) 和 [FFmpeg-Builds](https://github.com/yt-dlp/FFmpeg-Builds)。

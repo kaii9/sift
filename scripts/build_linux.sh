@@ -147,11 +147,15 @@ EOF
 Sift (析流) Linux Headless Edition
 ==================================
 
-快速启动（默认监听 127.0.0.1:8787，自动生成随机访问令牌并打印在日志中）：
-  ./start.sh
+首次试用（使用 OpenSSL 生成临时访问令牌，仅在自己的终端查看）：
+  token=$(openssl rand -hex 32) &&
+  printf '本次访问令牌 %s\n' "$token" &&
+  SIFT_WEB_TOKEN="$token" ./start.sh -http 127.0.0.1:8787 -data "$HOME/.local/share/sift"
 
-监听局域网 / Tailscale 并指定固定访问令牌与数据目录：
-  SIFT_WEB_TOKEN="your-strong-token" ./start.sh -http 0.0.0.0:8787 -data ~/.local/share/sift
+打开 http://127.0.0.1:8787 并输入上面打印的令牌。按 Ctrl+C 停止。
+引擎日志只显示地址。长期运行请固定 SIFT_WEB_TOKEN，重启后继续使用同一令牌。
+远程访问、指定下载盘、systemd 自启和升级请参阅
+https://github.com/kaii9/sift/blob/main/docs/headless.md
 
 内置组件（零本机环境依赖）：
   - sift-engine         纯 Go 1.25 统一后台引擎（含 Web/PWA、飞书/Telegram 机器人遥控）
