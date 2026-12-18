@@ -18,9 +18,11 @@
   <a href="#从源码构建">源码构建</a>
 </p>
 
-https://github.com/user-attachments/assets/fe3a020f-76db-40b8-96ab-80c80b9dac80
+https://github.com/user-attachments/assets/655d6d94-072d-47a2-a791-408c05c83a90
 
-**45 秒无声演示** · [下载原片（MP4，1080p，7.75 MB）](https://github.com/kaii9/sift/raw/refs/heads/main/docs/media/sift.mp4) · [仓库内文件](docs/media/sift.mp4)
+**45 秒中英双语无声演示** · Silent demo in Chinese and English
+
+[下载原片 / Download MP4（1080p，8.03 MB）](https://github.com/kaii9/sift/raw/refs/heads/main/docs/media/sift.mp4) · [仓库内文件](docs/media/sift.mp4)
 
 演示中的任务和速度为模拟数据，实际可用的画质、字幕和速度取决于内容来源、账号权限与网络条件。片中的 AI 操作需要另行配置命令行工具和 AI 客户端。
 
